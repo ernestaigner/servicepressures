@@ -1,0 +1,3221 @@
+---
+title: 'Service Pressures Analysis'
+output:
+  html_document:
+    code_folding: hide
+    fig_width: 10
+    fig_height: 10
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    toc_float:
+      collapsed: true
+      smooth_scroll: true
+    mathjax: default
+date: "2026-10-16"
+editor_options:
+  chunk_output_type: console
+---
+
+# Setup
+
+Knit from the project folder (`Work/`, the folder that contains this repository):
+the EXIOBASE results are read from `data/exiobase_3.10.2/`, the sector
+classification from `servicepressures/analysis/Sector_overview.xlsx`, the
+processed tables are cached in `data/services/`, and all figures and tables are
+written to `plots/services/`. The data folder is organised by source, one file per year:
+
+```
+servicepressures/analysis/
+  Sector_overview.xlsx                      sector / subsector / phase-out classification,
+                                            incl. order of the service subsectors (subsector_order)
+data/exiobase_3.10.2/                       EXIOBASE 3.10.2 results of 02-06-26 (shared with workpressures)
+  emissions_analysis/                       emissions_analysis_<year>.xlsx, 1995-2022 (one sheet per country)
+  workhours_analysis/                       workhours_analysis_<year>.xlsx, 1995-2022 (one sheet per country:
+                                            direct, upstream and downstream work hours by industry)
+  link_supplier_buyer_first_order/          Link-supplier-buyer_first_order_<year>.xlsx, 1995-2022
+                                            (sheets "Upstream work" / "Downstream work": industry x industry)
+  wh_supplier_to_buyer/                     WH_supplier_to_buyer_<year>.xlsx, 2022 only
+                                            (industry x industry + "Final demand")
+  ...                                       further result files, not read here
+data/services/                              processed tables (*.fst), written automatically
+```
+
+All results are based on EXIOBASE 3.10.2 (results of 02-06-26). Figures and
+tables refer to the latest year (2022) unless stated otherwise; the full
+1995-2022 series is kept in `datay` (emissions/work hours), `datawhy`
+(direct/embodied/enabled work hours) and `datafoly` (first-order links) for
+time-series analyses.
+
+## Settings
+
+```{r settings}
+
+# ---- Libraries ----
+library(data.table)   # data manipulation
+library(openxlsx)     # read Excel files (emissions_analysis)
+library(ggplot2)      # visualization
+library(patchwork)    # plot composition
+library(ggh4x)        # facet_grid2 (independent y-scales per facet)
+library(khroma)       # Paul Tol colour palettes
+library(gt)           # formatted tables
+library(fixest)       # Poisson fixed-effects regression
+library(modelsummary) # regression tables and coefficient plots
+# further packages used via namespace (must be installed): readxl, fst, scales, knitr,
+#   cluster, factoextra, NbClust, fpc, WeightedCluster, uwot (country clustering)
+
+# ---- Settings ----
+data_dir    <- "data/exiobase_3.10.2"                           # EXIOBASE results (folder structure see above)
+sector_file <- "servicepressures/analysis/Sector_overview.xlsx"   # sector classification
+plot_dir    <- "plots/services"                                 # output folder for figures
+dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
+years <- 1995:2022             # years read from the time-series files
+
+# ---- Cache of the processed data ----
+# Reading and merging the raw Excel files takes long. The processed tables are
+# stored as fst files in data/services/ and re-used as long as no input file
+# read below (incl. Sector_overview.xlsx) is newer than the cache; otherwise the raw data are
+# read again and the cache is rewritten. Set rebuild_cache <- TRUE to force
+# re-reading (e.g. after changing code in the read-data chunks).
+cache_dir     <- "data/services"
+rebuild_cache <- FALSE
+
+options(scipen = 999)  # Avoid scientific notation
+theme_set(theme_classic())
+
+# ---- macOS clipboard helpers ----
+# Off by default. Set to TRUE to copy each exported figure / appendix table to
+# the macOS clipboard when running chunks interactively. Never runs while
+# knitting and does nothing on other systems.
+clipboard <- FALSE
+
+use_clipboard <- function() {
+  clipboard && Sys.info()[["sysname"]] == "Darwin" && !isTRUE(getOption("knitr.in.progress"))
+}
+
+# copy a table as formatted (RTF) table to the clipboard, e.g. for pasting into Word
+clipr_table <- function(x) {
+  if (!use_clipboard()) return(invisible(x))
+  x <- as.data.table(x)
+  num <- names(x)[vapply(x, is.numeric, logical(1))]
+  if (length(num)) x[, (num) := lapply(.SD, function(v)
+    formatC(round(v, 2), decimal.mark = ",", format = "f", digits = 2)), .SDcols = num]
+  html <- as.character(knitr::kable(x, format = "html"))
+  system(paste0("echo ", shQuote(enc2utf8(html)),
+                " | textutil -stdin -inputencoding UTF-8 -format html -convert rtf -stdout | pbcopy"))
+  invisible(x)
+}
+
+# copy an exported png to the clipboard
+copy_plot <- function(path) {
+  if (use_clipboard()) system(paste0("osascript -e 'set the clipboard to (read (POSIX file \"",
+                            normalizePath(path), "\") as JPEG picture)'"))
+  invisible(path)
+}
+
+# ---- output helpers: figures and tables are numbered and saved in out_dir ----
+# out_dir and the numbering prefix are set at the start of each part
+# ("manuscript": Figure 1, 2, ...; "other": Figure A1, A2, ...)
+out_dir <- plot_dir
+.ctr <- new.env(); .ctr$prefix <- ""; .ctr$fig <- 0; .ctr$tab <- 0
+
+# export a figure (numbered file name), copy it to the clipboard (if activated) and
+# embed the exported PNG in the report with its number
+save_plot <- function(p, name, width = 8, height = 5, dpi = 600) {
+  .ctr$fig <- .ctr$fig + 1
+  file <- sprintf("figure%s%02d_%s.png", .ctr$prefix, .ctr$fig, name)
+  path <- file.path(out_dir, file)
+  ggsave(path, plot = p, width = width, height = height, dpi = dpi)
+  copy_plot(path)
+  knitr::asis_output(sprintf("\n\n![](%s)\n\n*Figure %s%d* (`%s`)\n\n", normalizePath(path), .ctr$prefix, .ctr$fig, file))
+}
+
+# save a table (numbered file name, CSV) and print it with kable
+kable_save <- function(x, ..., name = knitr::opts_current$get("label")) {
+  .ctr$tab <- .ctr$tab + 1
+  fwrite(as.data.table(x), file.path(out_dir, sprintf("table%s%02d_%s.csv", .ctr$prefix, .ctr$tab, name)))
+  knitr::kable(x, ...)
+}
+
+# save a gt table (numbered file name, HTML) and return it for printing
+save_gt <- function(tab, name = knitr::opts_current$get("label")) {
+  .ctr$tab <- .ctr$tab + 1
+  gt::gtsave(tab, file.path(out_dir, sprintf("table%s%02d_%s.html", .ctr$prefix, .ctr$tab, name)))
+  tab
+}
+
+```
+
+## Sector classification and mapping helpers
+
+```{r sector-classification}
+
+# ==== harmonise EXIOBASE industry names ====
+# The result files and the classification spell some industries differently:
+# result files carry two-character codes ("Textiles (17)") and use ";" inside
+# names where the classification uses "," (the classification uses "; " to
+# separate industries); the classification contains a few non-breaking and
+# trailing blanks. The same cleaning is applied to both sides.
+clean_industry <- function(x) {
+  x <- gsub(" ", "", x)      # non-breaking spaces
+  x <- gsub(" \\(..\\)", "", x)   # two-character codes, e.g. " (17)"
+  x <- gsub(";", ",", x)
+  x <- gsub(" +", " ", x)
+  tolower(trimws(x))
+}
+
+# ==== read sector classification ====
+secs_raw <- as.data.table(readxl::read_xlsx(sector_file))
+setnames(secs_raw, trimws(names(secs_raw)))   # header "sector " has a trailing blank
+secs <- unique(secs_raw[, id := .I][
+  , strsplit(industry, "; "), .(sector, subsector, phaseout, id)][
+  !is.na(V1), .(industry = clean_industry(V1), sector, subsector, phaseout)])
+stopifnot(!anyDuplicated(secs$industry))   # each industry belongs to exactly one group
+
+sector_levels <- c("Agriculture", "Construction", "Electricity and utilities",
+                   "Manufacturing", "Mining", "Services")
+
+# ==== add sector / subsector / phase-out to a table ====
+# col    : column holding the EXIOBASE industry name
+# suffix : suffix for the added columns (e.g. "_fo" for the linked industry)
+# extra  : additional mapping rows (e.g. "Final demand")
+# Industries without a mapping are reported and dropped (inner join).
+add_sectors <- function(dt, col = "industry", suffix = "", extra = NULL) {
+  map <- rbindlist(list(secs, extra), use.names = TRUE)
+  setnames(map, paste0(names(map), suffix))
+  u <- unique(dt[[col]])
+  dt[, (col) := clean_industry(u)[match(get(col), u)]]
+  miss <- setdiff(unique(dt[[col]]), map[[paste0("industry", suffix)]])
+  if (length(miss)) message("Industries without sector mapping (dropped): ",
+                            paste(miss, collapse = "; "))
+  merge(dt, map, by.x = col, by.y = paste0("industry", suffix))
+}
+
+# ==== read an industry x industry matrix (rows = industry, columns = industry_fo) ====
+read_matrix <- function(path, sheet) {
+  dt <- as.data.table(readxl::read_xlsx(path, sheet = sheet, .name_repair = "minimal"))
+  setnames(dt, 1, "industry")
+  melt(dt, id.vars = "industry", variable.name = "industry_fo", variable.factor = FALSE)
+}
+
+```
+
+## Read data
+
+The four read-data chunks below are only evaluated when the cache is missing
+or outdated (see settings); otherwise the processed tables are loaded from
+`data/services/` in the chunk "Cache" further below.
+
+```{r cache-check}
+cache_objects <- c("data", "datay", "datawh", "datawhy",
+                   "datafol", "datafoly", "datawhds", "datawhdsy")
+cache_files <- file.path(cache_dir, paste0(cache_objects, ".fst"))
+input_files <- c(sector_file,
+                 list.files(file.path(data_dir, c("emissions_analysis", "workhours_analysis",
+                                                  "link_supplier_buyer_first_order", "wh_supplier_to_buyer")),
+                            full.names = TRUE))
+use_cache <- !rebuild_cache && all(file.exists(cache_files)) &&
+  min(file.mtime(cache_files)) > max(file.mtime(input_files))
+cat(if (use_cache) "Cache is up to date -> processed data are loaded from" else
+      "Cache missing or outdated -> raw data are read and the cache is written to",
+    cache_dir, "\n")
+```
+
+### Emissions and work hours by industry and country
+
+```{r read-data, eval = !use_cache}
+
+# ==== read emissions data ====
+
+fun.x <- function(co, yr) {
+  dt <- data.table(read.xlsx(file.path(data_dir, "emissions_analysis",
+                                       paste0("emissions_analysis_", yr, ".xlsx")), sheet = co))
+  dt[, country := co]
+  dt[, year := yr]
+  return(dt)
+}
+data_read <- list()
+sheet_names <- getSheetNames(file.path(data_dir, "emissions_analysis",
+                                       paste0("emissions_analysis_", max(years), ".xlsx")))
+for (i in years) for (h in sheet_names) data_read[[paste0(i, h)]] <- fun.x(co = h, yr = i)
+data_read <- rbindlist(data_read)
+
+data <- data_read
+
+# --- Rename columns for consistency and clarity ---
+setnames(data, old = c(
+  "Sector",
+  "Working.hours.(hours)",
+  "Working.hours.-.Low-skilled.female.(hours)",
+  "Working.hours.-.Medium-skilled.female.(hours)",
+  "Working.hours.-.High-skilled.female.(hours)",
+  "Working.hours.-.Low-skilled.male.(hours)",
+  "Working.hours.-.Medium-skilled.male.(hours)",
+  "Working.hours.-.High-skilled.male.(hours)",
+  "Direct.emissions.(Mt.CO2e)",
+  "Downstream.emissions.-.total.(Mt.CO2e)",
+  "Downstream.emissions.-.first.level.(Mt.CO2e)",
+  "Downstream.emissions.-.domestic.(Mt.CO2e)",
+  "Upstream.emissions.(Mt.CO2e)",
+  "Upstream.emissions.-.first.level.(Mt.CO2e)",
+  "Upstream.emissions.-.domestic.(Mt.CO2e)",
+  "Consumption-based.emissions.-.total.(Mt.CO2e)",
+  "Consumption-based.emissions.-.domestic.(Mt.CO2e)",
+  "Wages.per.sector.(million.euro)",
+  "Value-added.per.sector.(million.euro)",
+  "Value-added.per.country.(million.euro)",
+  "country", "year"
+), new = c(
+  "sector", "wh_hrs",
+  "wh_lf", "wh_mf", "wh_hf",          # working hours: low/med/high-skilled female
+  "wh_lm", "wh_mm", "wh_hm",          # working hours: low/med/high-skilled male
+  "em_dir_tot",
+  "em_ds_tot", "em_ds_1st", "em_ds_dom",
+  "em_us_tot", "em_us_1st", "em_us_dom",
+  "em_wl_tot", "em_wl_dom",
+  "wage_sec_mio", "va_sec_mio", "va_ctry_mio",
+  "country", "year"
+))
+
+# work-life emissions: allocate the country total to sectors by their wage share
+data[, em_wl_tot := em_wl_tot * wage_sec_mio / sum(wage_sec_mio), by = .(year, country)]
+data[, em_wl_dom := em_wl_dom * wage_sec_mio / sum(wage_sec_mio), by = .(year, country)]
+
+# --- Replace zeros with NA ---
+vars_to_clean <- grep("sector|country", names(data), invert = TRUE, value = TRUE)
+data[, (vars_to_clean) := lapply(.SD, function(x) ifelse(x == 0, NA, x)), .SDcols = vars_to_clean]
+
+# --- Reshape data to long format and calculate intensity (per hour) ---
+data <- melt(data, id.vars = c("sector", "country", "wh_hrs", "year",
+                               "wh_lf", "wh_mf", "wh_hf", "wh_lm", "wh_mm", "wh_hm"))
+data[, value_hrs := value / wh_hrs]
+
+data[, variable := as.character(variable)]
+# --- Descriptive labels for variables ---
+var_labels <- c(
+  # Upstream emissions
+  em_us_tot  = "Embodied",
+  em_us_1st  = "Embodied (first-level)",
+  em_us_dom  = "Embodied (domestic)",
+
+  # Direct emissions
+  em_dir_tot = "Direct",
+
+  # Downstream emissions
+  em_ds_tot  = "Enabled",
+  em_ds_1st  = "Enabled (first-level)",
+  em_ds_dom  = "Enabled (domestic)",
+
+  # Work-life / consumption-based emissions
+  em_wl_tot  = "Work-life",
+  em_wl_dom  = "Work-life (domestic)",
+
+  # Economic
+  wage_sec_mio = "Wages (sector, € million)",
+  va_sec_mio   = "Value-added (sector, € million)",
+  va_ctry_mio  = "Value-added (country, € million)"
+)
+data[, variable_label := factor(var_labels[variable], levels = var_labels)]
+
+# ==== country mapping ====
+
+country_map <- data.table(
+  country = c(
+    # North America
+    "CA", "US",
+    # EU+
+    "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE",
+    "GR", "HU", "IE", "IT", "LV", "LT", "LU", "MT", "NL", "NO", "PL",
+    "PT", "RO", "SK", "SI", "ES", "SE", "CH", "GB",
+    # Asia and Pacific
+    "AU", "ID", "JP", "KR", "WA", "TW",
+    # Latin America and Caribbean
+    "BR", "MX", "WL",
+    # Eurasia and Middle East
+    "WE", "RU", "TR", "WM",
+    # China
+    "CN",
+    # Africa
+    "WF", "ZA",
+    # India
+    "IN"
+  ),
+  country_label = c(
+    # North America
+    "Canada", "United States",
+    # EU+
+    "Austria", "Belgium", "Bulgaria", "Croatia", "Cyprus", "Czechia",
+    "Denmark", "Estonia", "Finland", "France", "Germany", "Greece",
+    "Hungary", "Ireland", "Italy", "Latvia", "Lithuania", "Luxembourg",
+    "Malta", "Netherlands", "Norway", "Poland", "Portugal", "Romania",
+    "Slovak Republic", "Slovenia", "Spain", "Sweden", "Switzerland",
+    "United Kingdom",
+    # Asia and Pacific
+    "Australia", "Indonesia", "Japan", "Korea, Rep.", "RoW Asia and Pacific", "Taiwan",
+    # Latin America and Caribbean
+    "Brazil", "Mexico", "RoW Latin America",
+    # Eurasia and Middle East
+    "RoW Europe", "Russian Federation", "Turkey", "RoW Middle East",
+    # China
+    "China",
+    # Africa
+    "RoW Africa", "South Africa",
+    # India
+    "India"
+  ),
+  region = c(
+    rep("North America", 2),
+    rep("EU+", 30),
+    rep("Asia and Pacific", 6),
+    rep("Latin America and Caribbean", 3),
+    rep("Eurasia and Middle East", 4),
+    rep("China", 1),
+    rep("Africa", 2),
+    rep("India", 1)
+  )
+)
+
+data <- country_map[data, on = "country"]
+data[, region := factor(region, levels = c("Africa", "Asia and Pacific", "China", "EU+",
+                                           "Eurasia and Middle East", "India",
+                                           "Latin America and Caribbean", "North America"))]
+
+# ==== sector mapping ==== #
+
+setnames(data, "sector", "industry")
+data <- add_sectors(data, "industry")
+data[, sector := factor(sector, levels = sector_levels)]
+
+data <- data[grep("tot", variable)]
+
+data[, variable_label := factor(variable_label, levels = c("Embodied", "Direct", "Enabled", "Work-life"))]
+
+# ==== final tables ====
+data[, sector := droplevels(sector)]
+data[, region := droplevels(region)]
+data[, variable_label := droplevels(variable_label)]
+
+datay <- copy(data)            # all years
+max_year <- max(data$year)
+data <- data[year == max_year] # latest year
+
+```
+
+### Direct, embodied and enabled work hours by industry and country
+
+```{r read-data-workhours, eval = !use_cache}
+
+# ==== read work hours data ====
+
+fun.wh <- function(co, yr) {
+  dt <- data.table(read.xlsx(file.path(data_dir, "workhours_analysis",
+                                       paste0("workhours_analysis_", yr, ".xlsx")), sheet = co))
+  dt[, country := co]
+  dt[, year := yr]
+  return(dt)
+}
+data_read <- list()
+sheet_names <- getSheetNames(file.path(data_dir, "workhours_analysis",
+                                       paste0("workhours_analysis_", max(years), ".xlsx")))
+for (i in years) for (h in sheet_names) data_read[[paste0(i, h)]] <- fun.wh(co = h, yr = i)
+datawh <- rbindlist(data_read)
+rm(data_read)
+
+# --- Rename columns for consistency and clarity ---
+setnames(datawh, old = c(
+  "Sector",
+  "Direct.WH.(hours)",
+  "Downstream.WH.-.total.(hours)",
+  "Downstream.WH.-.first.order.(hours)",
+  "Downstream.WH.-.final.demand.(hours)",
+  "Upstream.WH.-.total.(hours)",
+  "Upstream.WH.-.first.order.(hours)",
+  "country", "year"
+), new = c(
+  "sector",
+  "wh_dir_tot",                          # Direct WH
+  "wh_ds_tot", "wh_ds_1st", "wh_ds_fd",  # Downstream: total / first-order / final-demand
+  "wh_us_tot", "wh_us_1st",              # Upstream: total / first-order
+  "country", "year"
+))
+
+# --- Replace zeros with NA ---
+vars_to_clean <- grep("sector|country", names(datawh), invert = TRUE, value = TRUE)
+datawh[, (vars_to_clean) := lapply(.SD, function(x) ifelse(x == 0, NA, x)), .SDcols = vars_to_clean]
+
+# --- Reshape data to long format ---
+datawh <- melt(datawh, id.vars = c("sector", "country", "year"))
+datawh[, variable := as.character(variable)]
+
+# --- Descriptive labels for variables ---
+var_labels_wh <- c(
+  # Upstream WH -> Embodied
+  wh_us_tot  = "Embodied",
+  wh_us_1st  = "Embodied (first-level)",
+
+  # Direct WH -> Direct
+  wh_dir_tot = "Direct",
+
+  # Downstream WH -> Enabled
+  wh_ds_tot  = "Enabled",
+  wh_ds_1st  = "Enabled (first-level)",
+  wh_ds_fd   = "Enabled (final demand)"
+)
+datawh[, variable_label := factor(var_labels_wh[variable], levels = var_labels_wh)]
+
+# ==== country mapping ====
+datawh <- country_map[datawh, on = "country"]
+datawh[, region := factor(region, levels = levels(data$region))]
+
+# ==== sector mapping ==== #
+setnames(datawh, "sector", "industry")
+datawh <- add_sectors(datawh, "industry")
+datawh[, sector := factor(sector, levels = sector_levels)]
+
+datawhy <- copy(datawh)                 # all years
+datawh <- datawh[year == max(year)]     # latest year
+
+```
+
+### First-order links between industries (upstream / downstream work)
+
+```{r read-data-links, eval = !use_cache}
+
+# ==== first-order links: work hours between supplying and buying industry ====
+# rows = industry, columns = linked industry (industry_fo); one file per year,
+# sheets "Upstream work" (embodied) and "Downstream work" (enabled)
+fol_sheets <- c("Upstream work", "Downstream work")
+
+datafol <- rbindlist(lapply(years, function(yr) {
+  f <- file.path(data_dir, "link_supplier_buyer_first_order",
+                 paste0("Link-supplier-buyer_first_order_", yr, ".xlsx"))
+  rbindlist(lapply(fol_sheets, function(sh) read_matrix(f, sh)[, `:=`(variable = sh, year = yr)]))
+}))
+
+# ==== sector mapping for both industries ====
+datafol <- add_sectors(datafol, "industry")
+datafol <- add_sectors(datafol, "industry_fo", suffix = "_fo")
+datafol[, sector    := factor(sector,    levels = sector_levels)]
+datafol[, sector_fo := factor(sector_fo, levels = sector_levels)]
+
+datafoly <- copy(datafol)                # all years
+datafol <- datafol[year == max(year)]    # latest year
+
+```
+
+### Work hours from supplying to buying industries and final demand
+
+```{r read-data-wh-supplier-buyer, eval = !use_cache}
+
+# ==== work hours going to other industries and to final demand ====
+# rows = supplying industry, columns = buying industry + "Final demand";
+# all years present in the folder are read (currently 2022 only)
+wh_files <- list.files(file.path(data_dir, "wh_supplier_to_buyer"),
+                       pattern = "^WH_supplier_to_buyer_[0-9]{4}\\.xlsx$", full.names = TRUE)
+
+datawhds <- rbindlist(lapply(wh_files, function(f)
+  read_matrix(f, 1)[, year := as.integer(gsub("\\D", "", basename(f)))]))
+
+# ==== sector mapping for both industries ("Final demand" as additional receiving sector) ====
+final_demand <- data.table(industry = "final demand", sector = "Final demand",
+                           subsector = "Final demand", phaseout = NA_character_)
+datawhds <- add_sectors(datawhds, "industry")
+datawhds <- add_sectors(datawhds, "industry_fo", suffix = "_fo", extra = final_demand)
+datawhds[, sector    := factor(sector,    levels = sector_levels)]
+datawhds[, sector_fo := factor(sector_fo, levels = c(sector_levels, "Final demand"))]
+
+datawhdsy <- copy(datawhds)                # all years
+datawhds <- datawhds[year == max(year)]    # latest year
+
+```
+
+### Cache
+
+```{r cache-load-write}
+if (use_cache) {
+  # load the processed tables
+  for (i in seq_along(cache_objects))
+    assign(cache_objects[i], fst::read_fst(cache_files[i], as.data.table = TRUE))
+} else {
+  # write the processed tables for the next run
+  dir.create(cache_dir, showWarnings = FALSE)
+  for (i in seq_along(cache_objects))
+    fst::write_fst(get(cache_objects[i]), cache_files[i], compress = 50)
+}
+max_year <- max(datay$year)
+```
+
+## Theme and colors
+
+```{r theme-colors}
+
+## 1. Take level orders straight from the data -> no hardcoded strings
+sector_lvls <- levels(data$sector)
+region_lvls <- levels(data$region)
+varlab_lvls <- levels(factor(data$variable_label))   # factor() in case it's character
+# service subsectors in the order of column "subsector_order" in Sector_overview.xlsx
+# (business services -> trade and transport -> private/recreational ->
+# public/foundational); subsectors without an order
+# are appended alphabetically
+subsector_lvls <- unique(secs_raw[sector == "Services" & !is.na(subsector_order)][
+  order(subsector_order), subsector])
+subsector_lvls <- c(subsector_lvls,
+                    sort(setdiff(unique(data[sector == "Services", subsector]), subsector_lvls)))
+phaseout_lvls <- c("Other", "Nuclear", "Fossil fuel", "Animal-based")
+
+## 2. Generate colorblind-safe palettes via package functions
+# Sectors: Okabe-Ito, dropping the leading black (index 1) -> distinct hues
+sector_pal <- palette.colors(length(sector_lvls) + 1L, "Okabe-Ito")[-1L]
+
+# Regions (8): Paul Tol 'muted' -- up to 9 CVD-safe hues
+region_pal <- as.vector(khroma::colour("muted")(length(region_lvls)))
+
+# variable_label (4): Paul Tol 'medium contrast' -- designed to also survive greyscale
+varlab_pal <- as.vector(khroma::colour("medium contrast")(length(varlab_lvls)))
+
+# Service subsectors (11): fixed colours from Paul Tol's schemes, in the
+# subsector order; neighbouring segments in the stacked bars contrast in hue
+# and lightness; business = blues, private = warm tones, public = greens.
+# Subsectors not listed here (if the classification changes) fall back to
+# Paul Tol 'discrete rainbow'.
+subsector_fixed <- c(
+  "Business services"                  = "#004488",  # dark blue
+  "FIRE"                               = "#88CCEE",  # cyan
+  "R&D"                                = "#332288",  # indigo
+  "IT & Communication"                 = "#BBCCEE",  # pale blue
+  "Wholesale and retail trade"         = "#0077BB",  # blue
+  "Transport"                          = "#EE7733",  # orange
+  "Hotel and restaurant services"      = "#DDCC77",  # sand
+  "Personal and recreational services" = "#CC6677",  # rose
+  "Education"                          = "#117733",  # green
+  "Health"                             = "#44AA99",  # teal
+  "Governance & Defense"               = "#999933"   # olive
+)
+subsector_pal <- subsector_fixed[subsector_lvls]
+if (anyNA(subsector_pal)) subsector_pal[is.na(subsector_pal)] <-
+  as.vector(khroma::colour("discrete rainbow")(sum(is.na(subsector_pal))))
+
+## 3. Key colors to level names -> congruent mapping everywhere
+sector_cols    <- setNames(sector_pal, sector_lvls)
+region_cols    <- setNames(region_pal, region_lvls)
+varlab_cols    <- setNames(varlab_pal, varlab_lvls)
+subsector_cols <- setNames(subsector_pal, subsector_lvls)
+# receiving sectors incl. final demand (next Okabe-Ito hue)
+receiving_cols <- c(sector_cols, `Final demand` = unname(palette.colors(8L, "Okabe-Ito")[8L]))
+# phase-out categories (Paul Tol 'high contrast' + grey for "Other")
+phaseout_cols  <- c(Other = "#BBBBBB", Nuclear = "#DDAA33",
+                    `Fossil fuel` = "#000000", `Animal-based` = "#BB5566")
+# services vs. all other sectors
+services_cols  <- c(Other = "#BBBBBB", Services = unname(sector_cols["Services"]))
+
+## 4. Reusable scales -- a small factory to avoid repetition
+make_scales <- function(values) list(
+  fill   = function(...) scale_fill_manual(values = values, drop = FALSE, ...),
+  colour = function(...) scale_colour_manual(values = values, drop = FALSE, ...)
+)
+sec <- make_scales(sector_cols)
+reg <- make_scales(region_cols)
+var <- make_scales(varlab_cols)
+# subsector is a factor that also carries the other sectors' subsectors ->
+# limit the legend to the service subsectors (in their order)
+sub <- list(
+  fill   = function(...) scale_fill_manual(values = subsector_cols, limits = subsector_lvls, ...),
+  colour = function(...) scale_colour_manual(values = subsector_cols, limits = subsector_lvls, ...)
+)
+rec <- make_scales(receiving_cols)
+pho <- make_scales(phaseout_cols)
+
+scale_fill_sector    <- sec$fill;  scale_colour_sector    <- sec$colour
+scale_fill_region    <- reg$fill;  scale_colour_region    <- reg$colour
+scale_fill_varlab    <- var$fill;  scale_colour_varlab    <- var$colour
+scale_fill_subsector <- sub$fill;  scale_colour_subsector <- sub$colour
+scale_fill_receiving <- rec$fill;  scale_colour_receiving <- rec$colour
+scale_fill_phaseout  <- pho$fill;  scale_colour_phaseout  <- pho$colour
+# US-spelling aliases
+scale_color_sector    <- scale_colour_sector
+scale_color_region    <- scale_colour_region
+scale_color_varlab    <- scale_colour_varlab
+scale_color_subsector <- scale_colour_subsector
+
+# subsector as factor in all tables: service subsectors in the order above
+# (controls stacking, legend and table row order); other sectors' subsectors after
+set_subsector_levels <- function(dt) {
+  lv <- c(subsector_lvls, sort(setdiff(unique(as.character(dt$subsector)), subsector_lvls)))
+  dt[, subsector := factor(subsector, levels = lv)]
+}
+set_subsector_levels(data);     set_subsector_levels(datay)
+set_subsector_levels(datawh);   set_subsector_levels(datawhy)
+set_subsector_levels(datafol);  set_subsector_levels(datafoly)
+set_subsector_levels(datawhds); set_subsector_levels(datawhdsy)
+
+# phase-out label: empty/NA -> "Other", fixed level order
+as_phaseout <- function(x) factor(fifelse(is.na(x) | x == "", "Other", x), levels = phaseout_lvls)
+
+## 5. Shared report theme -- one look for every bar and line chart:
+## no gridlines or ticks, a faint baseline at the bottom, rotated x labels,
+## and centered bold titles/strips
+theme_report <- function(base_size = 11) {
+  theme_minimal(base_size = base_size) +
+    theme(
+      panel.grid.minor   = element_blank(),
+      panel.grid.major.x = element_blank(),
+      panel.grid.major.y = element_blank(),
+      axis.ticks         = element_blank(),
+      axis.line.x        = element_line(color = "grey50", linewidth = 0.3),
+      axis.text.x        = element_text(angle = 45, hjust = 1),
+      axis.title.x       = element_blank(),
+      legend.position    = "bottom",
+      legend.title       = element_blank(),
+      strip.background   = element_blank(),
+      strip.text         = element_text(size = 10, face = "bold", hjust = 0.5),
+      plot.title         = element_text(size = 10, face = "bold", hjust = 0.5),
+      plot.margin        = margin(t = 20, r = 20, b = 20, l = 20, unit = "pt")
+    )
+}
+
+## Drop the topmost "pretty" break so no panel gets a gridline sitting right
+## at (or just below) the ceiling
+breaks_drop_top <- function(lims) {
+  b <- scales::extended_breaks()(lims)
+  b[-length(b)]
+}
+
+## Table of intensities (kg CO2e/hour), total emissions (Mt CO2e) and working
+## hours (billions) by approach; `stub` = grouping column (sector or subsector)
+intensity_table <- function(ap, stub) {
+  ap_wide <- dcast(ap, as.formula(paste(stub, "+ wh_hrs ~ variable")),
+                   value.var = c("intensity", "emissions"))
+  setcolorder(ap_wide, c(stub,
+                         "intensity_Embodied", "intensity_Direct", "intensity_Enabled", "intensity_Work-life",
+                         "emissions_Embodied", "emissions_Direct", "emissions_Enabled", "emissions_Work-life",
+                         "wh_hrs"))
+  ap_wide |>
+    gt(rowname_col = stub) |>
+    tab_spanner(label = "Intensity (kg CO₂e/hour)",
+                columns = c("intensity_Embodied", "intensity_Direct", "intensity_Enabled", "intensity_Work-life")) |>
+    tab_spanner(label = "Total emissions (Mt CO₂e)",
+                columns = c("emissions_Embodied", "emissions_Direct", "emissions_Enabled", "emissions_Work-life")) |>
+    cols_label(
+      intensity_Embodied    = "Embodied",
+      emissions_Embodied    = "Embodied",
+      intensity_Direct      = "Direct",
+      emissions_Direct      = "Direct",
+      intensity_Enabled     = "Enabled",
+      emissions_Enabled     = "Enabled",
+      `intensity_Work-life` = "Work-life",
+      `emissions_Work-life` = "Work-life",
+      wh_hrs                = "Working hours (billions)"
+    ) |>
+    fmt_number(columns = starts_with("intensity_"), decimals = 2, sep_mark = " ") |>
+    fmt_number(columns = starts_with("emissions_"), decimals = 0, sep_mark = " ") |>
+    fmt_number(columns = "wh_hrs", decimals = 0, use_seps = TRUE, sep_mark = " ") |>
+    tab_style(style = cell_text(weight = "bold"), locations = cells_column_spanners()) |>
+    tab_style(style = cell_text(weight = "bold"), locations = cells_stub()) |>
+    tab_options(table.font.size = 12, column_labels.font.weight = "bold", stub.font.weight = "bold")
+}
+
+```
+
+# Manuscript
+
+Figures and tables in the order of the manuscript. Files are saved in
+`plots/services/manuscript/` (figures as PNG, tables as HTML/CSV), numbered as here.
+
+```{r part-setup-Manuscript}
+# figures and tables of this part are saved in manuscript/ (inside plots/services/)
+out_dir <- file.path(plot_dir, "manuscript")
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+.ctr$prefix <- ""; .ctr$fig <- 0; .ctr$tab <- 0
+```
+
+## Working hours
+
+### Figure 1: Working hours (billions) in services and all other sectors, by region, 2022.
+
+```{r share-of-service-work}
+
+# one row per industry-country (variable == "em_dir_tot") -> each hour is counted once
+ap <- data[variable == "em_dir_tot",
+           .(wh_total = sum(wh_hrs, na.rm = TRUE)),
+           by = .(region, sector)][!wh_total < 0]
+ap[, group := factor(fifelse(sector == "Services", "Services", "Other"), levels = c("Other", "Services"))]
+
+p <- ggplot(ap, aes(x = region, y = wh_total / 1e9, fill = group)) +
+  geom_col(width = 0.7) +
+  scale_fill_manual(values = services_cols) +
+  guides(fill = guide_legend(reverse = TRUE)) +
+  ylab("Working hours (billions)") +
+  scale_y_continuous(breaks = breaks_drop_top, expand = expansion(mult = c(0, 0.08))) +
+  theme_report()
+
+save_plot(p, "share_of_service_work")
+
+```
+
+
+## Emissions by approach
+
+### Table 1: Total and sectoral emission intensities (kg CO~2~e/hour), total emissions (Mt CO~2~e) by approach, and working hours (billions), 2022.
+
+```{r tab-overview-sectors}
+
+ap <- data[grep("_tot", variable),
+           .(emissions = sum(value, na.rm = TRUE),
+             wh_hrs = sum(wh_hrs, na.rm = TRUE)),
+           .(variable = variable_label, sector)]
+ap1 <- data[grep("_tot", variable),
+            .(emissions = sum(value, na.rm = TRUE),
+              wh_hrs = sum(wh_hrs, na.rm = TRUE)),
+            .(variable = variable_label)][, sector := "Total"]
+ap <- rbindlist(list(ap, ap1), use.names = TRUE)
+ap[, intensity := emissions / wh_hrs * 1e9]
+ap[, wh_hrs := wh_hrs / 1e9]
+
+save_gt(intensity_table(ap, "sector"), "emission_intensities_by_sector")
+
+```
+
+### Figures 2-4: Service subsectors in emissions by approach and in working hours, by region, 2022: (b) absolute, (c) deviation of shares from the global mean, (d) intensities relative to the global mean.
+
+One facet per approach (x = region) plus working hours on the right; stacked
+by service subsector (panel (a), shares, is in the section "Other"). Panel (c) shows, for each region, the subsector's share
+minus its global share (percentage points): segments above zero are
+over-represented, below zero under-represented relative to the world.
+
+```{r overview-approach-region-data}
+
+# emissions (Gt CO2e) and working hours (billions) by subsector x region
+ov_em <- data[grepl("_tot", variable) & sector == "Services",
+              .(value = sum(value, na.rm = TRUE) / 1000),
+              by = .(subsector, region, variable = variable_label)]
+ov_wh <- data[variable == "em_dir_tot" & sector == "Services",
+              .(value = sum(wh_hrs, na.rm = TRUE) / 1e9),
+              by = .(subsector, region)][, variable := "Working hours"]
+ov <- rbindlist(list(ov_em[, variable := as.character(variable)], ov_wh), use.names = TRUE)
+ov[, variable := factor(variable, levels = c(varlab_lvls, "Working hours"))]
+
+# shares within region and global shares -> deviation in percentage points
+ov[, share := value / sum(value), by = .(region, variable)]
+ov[, share_global := sum(value), by = .(subsector, variable)]
+ov[, share_global := share_global / sum(value), by = .(variable)]
+ov[, deviation := (share - share_global) * 100]
+
+# type: "share", "absolute" or "deviation"
+overview_plot <- function(type) {
+  yvar  <- switch(type, share = "share", absolute = "value", deviation = "deviation")
+  y_em  <- switch(type, share = NULL, absolute = "Gt CO₂e",
+                  deviation = "Deviation from global share (pp)")
+  y_wh  <- switch(type, share = NULL, absolute = "Working hours (billions)",
+                  deviation = NULL)
+  y_scale <- switch(type,
+    share     = scale_y_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.02))),
+    absolute  = scale_y_continuous(breaks = breaks_drop_top, expand = expansion(mult = c(0, 0.08))),
+    deviation = scale_y_continuous(expand = expansion(mult = 0.05)))
+  base <- function(d) {
+    p <- ggplot(d, aes(x = region, y = .data[[yvar]], fill = subsector))
+    if (type == "deviation") p <- p + geom_hline(yintercept = 0, colour = "grey40", linewidth = 0.3)
+    p + geom_col(position = "stack", width = 0.7) +
+      scale_fill_subsector() + y_scale + theme_report()
+  }
+  p_em <- base(ov[variable != "Working hours"]) +
+    facet_wrap(~ variable, nrow = 1) + labs(y = y_em)
+  p_wh <- base(ov[variable == "Working hours"]) +
+    facet_wrap(~ variable, nrow = 1) + labs(y = y_wh)
+  # shares and deviations: one common y-scale for emissions and hours
+  if (type != "absolute") p_em <- p_em + theme(axis.title.y = if (is.null(y_em)) element_blank() else element_text())
+  if (type != "absolute") p_wh <- p_wh + theme(axis.title.y = element_blank())
+  if (type == "deviation") {
+    lim <- range(ov[, .(pos = sum(pmax(deviation, 0)), neg = sum(pmin(deviation, 0))),
+                    by = .(region, variable)][, c(pos, neg)])
+    p_em <- p_em + coord_cartesian(ylim = lim); p_wh <- p_wh + coord_cartesian(ylim = lim)
+  }
+  p_em + guides(fill = guide_legend(nrow = 3, byrow = TRUE)) +
+    p_wh + guides(fill = guide_legend(nrow = 3, byrow = TRUE)) +
+    plot_layout(widths = c(4, 1), guides = "collect") &
+    theme(legend.position = "bottom")
+}
+
+```
+
+#### Figure 2: (b) Absolute
+
+```{r overview-approach-region-absolute}
+save_plot(overview_plot("absolute"), "overview_approach_region_absolute", width = 14, height = 6.5)
+```
+
+
+#### Figure 3: (c) Deviation from the global mean
+
+```{r overview-approach-region-deviation}
+save_plot(overview_plot("deviation"), "overview_approach_region_deviation", width = 14, height = 6.5)
+```
+
+
+#### Figure 4: (d) Emission intensity relative to the global mean (heatmap)
+
+Ratio of each subsector's emission intensity in a region to the subsector's
+global intensity (both = total emissions / total working hours), per approach.
+Colours are on a log~2~ scale (1 = global level; red = more, blue = less
+emission-intensive than the subsector's global average; values beyond 1/8 and
+8 are capped in colour). Cells with less than 1 billion working
+hours are shown in grey (intensities based on very few hours are unreliable).
+
+```{r intensity-ratio-heatmap-data}
+min_hours_bn <- 1   # cells below this number of working hours (billions) are greyed out
+
+ir <- data[sector == "Services" & variable_label %in% varlab_lvls,
+           .(emissions = sum(value, na.rm = TRUE), wh = sum(wh_hrs, na.rm = TRUE)),
+           by = .(subsector, region, approach = variable_label)]
+ir[, intensity := emissions / wh]
+ir[, intensity_global := sum(emissions) / sum(wh), by = .(subsector, approach)]
+ir[, ratio := intensity / intensity_global]
+ir[, log2_ratio := fifelse(wh / 1e9 >= min_hours_bn & is.finite(ratio) & ratio > 0,
+                           log2(ratio), NA_real_)]
+ir[, label := fifelse(is.na(log2_ratio), "",
+                      fifelse(ratio < 10, sprintf("%.1f", ratio), sprintf("%.0f", ratio)))]
+ir[, approach := factor(approach, levels = varlab_lvls)]
+```
+
+```{r intensity-ratio-heatmap}
+p <- ggplot(ir, aes(x = region, y = subsector, fill = log2_ratio)) +
+  geom_tile(colour = "white", linewidth = 0.4) +
+  geom_text(aes(label = label), size = 3.6, colour = "grey15") +
+  facet_wrap(~ approach, ncol = 2) +
+  scale_x_discrete(labels = scales::label_wrap(12)) +                     # line breaks in long labels
+  scale_y_discrete(limits = rev(subsector_lvls), labels = scales::label_wrap(20)) +   # first subsector on top
+  scale_fill_gradient2(low = "#2166AC", mid = "#F7F7F7", high = "#B2182B", midpoint = 0,
+                       limits = c(-3, 3), oob = scales::squish, na.value = "grey85",
+                       breaks = -3:3, labels = c("1/8", "1/4", "1/2", "1", "2", "4", "8"),
+                       name = "Intensity relative to\nglobal subsector mean") +
+  theme_report(base_size = 13) +
+  theme(axis.title.y     = element_blank(),
+        axis.line.x      = element_blank(),
+        axis.text.x      = element_text(angle = 0, hjust = 0.5, size = 10.5),
+        axis.text.y      = element_text(size = 11),
+        strip.text       = element_text(size = 13, face = "bold"),
+        legend.title     = element_text(size = 11),
+        legend.text      = element_text(size = 10.5),
+        legend.key.width = unit(1.8, "cm"),
+        panel.spacing    = unit(1.5, "lines"))
+
+save_plot(p, "intensity_ratio_heatmap_region_subsector", width = 14, height = 12)
+```
+
+
+### Figures 5-6: Service subsectors in working hours by gender and by skill level, 2022: (a) absolute and (b) deviation of shares from all service workers.
+
+Global service working hours of women and men (Figure 5) and of low-, medium-
+and high-skilled workers (Figure 6), stacked by service subsector: (a) in
+billion hours, (b) the subsector's share in the hours of the group minus its
+share in the hours of all service workers (percentage points; above zero =
+over-represented in the group).
+
+```{r worker-groups-data}
+wg <- data[variable == "em_dir_tot" & sector == "Services",
+           .(subsector,
+             Women            = rowSums(cbind(wh_lf, wh_mf, wh_hf), na.rm = TRUE),
+             Men              = rowSums(cbind(wh_lm, wh_mm, wh_hm), na.rm = TRUE),
+             `Low skilled`    = rowSums(cbind(wh_lf, wh_lm), na.rm = TRUE),
+             `Medium skilled` = rowSums(cbind(wh_mf, wh_mm), na.rm = TRUE),
+             `High skilled`   = rowSums(cbind(wh_hf, wh_hm), na.rm = TRUE),
+             All              = fifelse(is.na(wh_hrs), 0, wh_hrs))]
+wg <- melt(wg, id.vars = "subsector", variable.name = "group", value.name = "hours")[
+  , .(hours = sum(hours) / 1e9), by = .(subsector, group)]
+wg[, share := hours / sum(hours), by = group]
+wg <- merge(wg, wg[group == "All", .(subsector, share_all = share)], by = "subsector")
+wg[, deviation := (share - share_all) * 100]
+
+group_plot <- function(groups) {
+  d <- wg[group %in% groups][, group := factor(group, levels = groups)]
+  p_abs <- ggplot(d, aes(x = group, y = hours, fill = subsector)) +
+    geom_col(position = "stack", width = 0.6) +
+    scale_fill_subsector() +
+    scale_y_continuous(breaks = breaks_drop_top, expand = expansion(mult = c(0, 0.08))) +
+    ggtitle("a) Working hours (billions)") +
+    theme_report() + theme(axis.title.y = element_blank())
+  p_dev <- ggplot(d, aes(x = group, y = deviation, fill = subsector)) +
+    geom_hline(yintercept = 0, colour = "grey40", linewidth = 0.3) +
+    geom_col(position = "stack", width = 0.6) +
+    scale_fill_subsector() +
+    scale_y_continuous(expand = expansion(mult = 0.05)) +
+    ggtitle("b) Deviation from the share among all service workers (pp)") +
+    theme_report() + theme(axis.title.y = element_blank())
+  (p_abs | p_dev) + plot_layout(guides = "collect") &
+    guides(fill = guide_legend(nrow = 3, byrow = TRUE)) & theme(legend.position = "bottom")
+}
+```
+
+#### Figure 5: By gender
+
+```{r worker-groups-gender}
+save_plot(group_plot(c("Women", "Men")), "working_hours_gender_subsector", width = 10, height = 6.5)
+```
+
+#### Figure 6: By skill level
+
+```{r worker-groups-skill}
+save_plot(group_plot(c("Low skilled", "Medium skilled", "High skilled")), "working_hours_skill_subsector",
+          width = 11, height = 6.5)
+```
+
+### Table 2: Emission intensities (kg CO~2~e/hour), total emissions (Mt CO~2~e) by approach, and working hours (billions), by service subsector, 2022.
+
+```{r tab-overview-services}
+
+ap <- data[grepl("_tot", variable) & sector == "Services",
+           .(emissions = sum(value, na.rm = TRUE),
+             wh_hrs = sum(wh_hrs, na.rm = TRUE)),
+           .(variable = variable_label, subsector)]
+ap1 <- data[grepl("_tot", variable) & sector == "Services",
+            .(emissions = sum(value, na.rm = TRUE),
+              wh_hrs = sum(wh_hrs, na.rm = TRUE)),
+            .(variable = variable_label)][, subsector := "Services total"]
+ap <- rbindlist(list(ap, ap1), use.names = TRUE)
+ap[, subsector := factor(subsector, levels = c(subsector_lvls, "Services total"))]   # total as last row
+ap[, intensity := emissions / wh_hrs * 1e9]
+ap[, wh_hrs := wh_hrs / 1e9]
+
+save_gt(intensity_table(ap, "subsector"), "emission_intensities_by_service_subsector")
+
+```
+
+### Figures 7-8: Emission intensity of services (kg CO~2~e/hour) by approach, (a) by service subsector and (b) by region, 2022: absolute and contribution to the deviation from the global services average.
+
+Like Figure 3 of the work-emissions paper, but for services only. Stacking the
+four approaches gives a "total" intensity (additive view: an emission can
+appear in up to four approaches, so use this for relative comparisons only).
+The dashed line in the absolute version marks the global services average
+(sum of the four approaches, i.e. the height of a stacked bar; divided by four
+it is the mean intensity per approach).
+In the deviation version each segment is the group's *contribution* to the
+deviation from the global services average: its share of service working hours
+times (group intensity - global services intensity) for that approach. Above
+zero, the group pulls the global average up, below zero down; the number is the
+net contribution of the group. For each approach, the contributions of all
+subsectors (panel a) and of all regions (panel b) add up to exactly zero, i.e.
+the figure decomposes the global services average.
+
+```{r services-intensity-stack-data}
+
+# intensity per approach and group = emissions / working hours (kg CO2e/hour)
+stack_int_services <- function(by_var) {
+  dt <- data[sector == "Services" & grepl("_tot", variable),
+             .(emissions = sum(value,  na.rm = TRUE),
+               wh_hrs    = sum(wh_hrs, na.rm = TRUE)),
+             by = c("variable_label", by_var)]
+  dt[, intensity := emissions / wh_hrs * 1e9]                 # Mt / h -> kg / h
+  glob <- data[sector == "Services" & grepl("_tot", variable),
+               .(intensity_global = sum(value, na.rm = TRUE) / sum(wh_hrs, na.rm = TRUE) * 1e9),
+               by = variable_label]
+  dt <- merge(dt, glob, by = "variable_label")
+  # contribution to the deviation from the global average: hours share x (intensity - global);
+  # sums to zero over all groups for each approach
+  dt[, wh_share := wh_hrs / sum(wh_hrs), by = variable_label]
+  dt[, deviation := wh_share * (intensity - intensity_global)]
+  dt[, total := sum(intensity), by = by_var]
+  dt[, total_dev := sum(deviation), by = by_var]
+  dt[, variable_label := factor(variable_label, levels = varlab_lvls)]
+  dt[is.finite(intensity)]
+}
+
+int_sub <- stack_int_services("subsector")[, subsector := factor(subsector, levels = subsector_lvls)]
+int_reg <- stack_int_services("region")
+global_total <- int_sub[, .(g = intensity_global[1]), by = variable_label][, sum(g)]   # global services total
+
+# type: "absolute" or "deviation"
+plot_stack_services <- function(dt, by_var, type = "absolute") {
+  yvar <- if (type == "absolute") "intensity" else "deviation"
+  # labels: total (absolute) or net deviation, placed at the end of the stack
+  if (type == "absolute") {
+    lab <- unique(dt[, .(x = get(by_var), y = total, label = sprintf("%.1f", total))])
+  } else {
+    lab <- dt[, .(y = fifelse(total_dev[1] >= 0, sum(pmax(deviation, 0)), sum(pmin(deviation, 0))),
+                  label = sprintf("%+.2f", total_dev[1])), by = .(x = get(by_var))]
+  }
+  lab[, vj := fifelse(y >= 0, -0.4, 1.4)]
+  p <- ggplot(dt, aes(x = .data[[by_var]], y = .data[[yvar]], fill = variable_label))
+  p <- p + if (type == "absolute") {
+    list(geom_hline(yintercept = global_total, linetype = "dashed", colour = "grey50", linewidth = 0.3),
+         annotate("text", x = Inf, y = global_total, hjust = 1.02, vjust = -0.6, size = 3, colour = "grey40",
+                  label = sprintf("global services average %.1f (= 4 × %.1f)",
+                                  global_total, global_total / 4)))
+  } else {
+    geom_hline(yintercept = 0, colour = "grey40", linewidth = 0.3)
+  }
+  p + geom_col(position = "stack", width = 0.7) +
+    geom_label(data = lab, aes(x = x, y = y, label = label, vjust = vj), inherit.aes = FALSE,
+               size = 3.2, label.size = 0,
+               label.padding = unit(0.12, "lines"), fill = "white") +
+    scale_fill_varlab() +
+    scale_y_continuous(expand = expansion(mult = c(if (type == "absolute") 0 else 0.1, 0.1))) +
+    labs(fill = NULL) +
+    theme_report() +
+    theme(axis.title.y = element_blank())
+}
+
+services_stack_figure <- function(type) {
+  unit <- if (type == "absolute") "kg CO₂e/hour" else
+    "contribution to deviation from global services average, kg CO₂e/hour"
+  p_sub <- plot_stack_services(int_sub, "subsector", type) + ggtitle(paste0("a) By service subsector (2022, ", unit, ")"))
+  p_reg <- plot_stack_services(int_reg, "region",    type) + ggtitle(paste0("b) By region (2022, ", unit, ")"))
+  # same y-range in both panels (from the stacked positive / negative sums)
+  yvar <- if (type == "absolute") "intensity" else "deviation"
+  stack_range <- function(dt, by_var) {
+    r <- dt[, .(pos = sum(pmax(get(yvar), 0)), neg = sum(pmin(get(yvar), 0))), by = by_var]
+    c(min(r$neg), max(r$pos))
+  }
+  rng <- range(stack_range(int_sub, "subsector"), stack_range(int_reg, "region"), 0)
+  (p_sub + coord_cartesian(ylim = rng) | p_reg + coord_cartesian(ylim = rng)) +
+    plot_layout(widths = c(11, 8), guides = "collect") &
+    theme(legend.position = "bottom")
+}
+
+```
+
+#### Figure 7: Absolute
+
+```{r services-intensity-stack-absolute}
+save_plot(services_stack_figure("absolute"), "services_intensity_stacked_subsector_region_absolute", width = 12, height = 6.5)
+```
+
+#### Figure 8: Contribution to the deviation from the global services average
+
+```{r services-intensity-stack-deviation}
+save_plot(services_stack_figure("deviation"), "services_intensity_stacked_subsector_region_deviation", width = 12, height = 6.5)
+```
+
+## Regression analysis
+
+### Table 3: Relative emission intensities (exponentiated Poisson coefficients) by approach, with service subsectors (ref. = all non-service sectors combined), region (ref. = EU+) and worker characteristics (gender and skill-level shares) as regressors, 2022.
+
+Specification as Table 3 of the work-emissions paper (Poisson model of
+emissions with log working hours as offset, standard errors clustered by
+country and industry), but for 2022 only (cross-section, so no year fixed
+effects) and with the service sector split
+into its subsectors and all other sectors (agriculture, construction,
+electricity and utilities, manufacturing, mining) combined into one reference
+category. The coefficients are grouped into service subsectors, regions and
+worker characteristics: each service subsector coefficient is its emission
+intensity relative to the non-service economy, regions are relative to EU+. Stars indicate significance (\*p<0.1,
+\*\*p<0.05, \*\*\*p<0.01); 95% confidence intervals in brackets.
+
+```{r reg-model, results='hide', message=FALSE, warning=FALSE}
+
+ref_group  <- "Non-service sectors"          # reference category: all non-service sectors combined
+ref_region <- "EU+"                          # reference region
+other_sectors <- setdiff(sector_lvls, "Services")
+group_lvls    <- c(ref_group, subsector_lvls)
+reg_region_lvls <- c(ref_region, setdiff(region_lvls, ref_region))
+
+reg <- data[grep("tot", variable),   # 2022 only (cross-section)
+             .(intensity = value_hrs, emissions = value, indicator = variable_label,
+               sector, subsector, industry, region, country, year, hours = wh_hrs,
+               wh_male_share      = (wh_lm + wh_mm + wh_hm) / (wh_lm + wh_mm + wh_hm + wh_lf + wh_mf + wh_hf),
+               wh_lowskill_share  = (wh_lf + wh_lm)         / (wh_lm + wh_mm + wh_hm + wh_lf + wh_mf + wh_hf),
+               wh_highskill_share = (wh_hf + wh_hm)         / (wh_lm + wh_mm + wh_hm + wh_lf + wh_mf + wh_hf))]
+
+# one categorical regressor: service subsector for services, one common category otherwise
+reg[, group := factor(fifelse(sector == "Services", as.character(subsector), ref_group),
+                      levels = group_lvls)]
+reg[, indicator := droplevels(indicator)]
+# zero emissions were stored as NA in the read-data chunk; restore them as true zeros (Poisson handles zeros)
+reg[is.na(emissions) & !is.na(hours) & hours > 0, `:=`(emissions = 0, intensity = 0)]
+reg <- reg[!is.na(emissions)]
+# tiny negative values (rounding noise in Enabled/Embodied) -> 0; Poisson needs y >= 0
+stopifnot(reg[emissions < 0, all(emissions > -1e-6)])
+reg[emissions < 0, `:=`(emissions = 0, intensity = 0)]
+
+reg[, region := factor(as.character(region), levels = reg_region_lvls)]
+
+# drop cells with (near-)zero working hours
+reg <- reg[hours > 1]
+# columns fepois actually uses (DV, offset, RHS) -- this is what it NA-drops on
+mvars <- c("emissions", "hours", "group", "region",
+           "wh_male_share", "wh_lowskill_share", "wh_highskill_share", "year")
+
+# 1) drop rows fepois would drop as NA, up front
+reg_cc <- reg[complete.cases(reg[, ..mvars])]
+
+# 2) the unit observed across indicators (group/region are nested in these)
+key   <- c("industry", "country", "year")
+n_ind <- uniqueN(reg_cc$indicator)              # 4
+
+# 3) keep only cells present for ALL four indicators
+reg_bal <- reg_cc[, if (uniqueN(indicator) == n_ind) .SD, by = key]
+
+# 4) fifth indicator "Total" = Direct + Embodied + Enabled + Work-life for the same
+#    industry-country-year (additive / multiple-causation view; relative comparisons only)
+reg_tot <- reg_bal[, .(emissions = sum(emissions), indicator = "Total"),
+                   by = .(industry, country, year, group, region, hours,
+                          wh_male_share, wh_lowskill_share, wh_highskill_share)]
+reg_tot[, intensity := emissions / hours]
+stopifnot(nrow(reg_tot) == nrow(reg_bal) / n_ind)   # one Total row per cell
+reg_bal[, indicator := as.character(indicator)]
+reg_bal <- rbindlist(list(reg_bal, reg_tot), use.names = TRUE, fill = TRUE)
+ind_order <- c("Embodied", "Direct", "Enabled", "Work-life", "Total")
+reg_bal[, indicator := factor(indicator, levels = ind_order)]
+
+models <- fepois(emissions ~ group + region +
+                   wh_male_share + wh_lowskill_share + wh_highskill_share,
+                 offset   = ~log(hours),
+                 vcov     = ~country + industry,
+                 data     = reg_bal,
+                 split    = ~indicator,
+                 glm.iter = 500)
+
+# plain named list in a fixed column order (Embodied, Direct, Enabled, Work-life, Total)
+m_names <- gsub("sample.var: indicator; sample: ", "", names(models))
+models  <- setNames(lapply(ind_order, \(k) models[[which(m_names == k)]]), ind_order)
+
+# term labels and variable groups (used by the table and the coefficient plots)
+worker_terms <- c(wh_male_share      = "Male (share)",
+                  wh_lowskill_share  = "Low skilled (share)",
+                  wh_highskill_share = "High skilled (share)")
+term_map <- data.table(
+  term  = c(paste0("group", group_lvls[-1]), paste0("region", reg_region_lvls[-1]), names(worker_terms)),
+  label = c(group_lvls[-1], reg_region_lvls[-1], unname(worker_terms)),
+  grp   = c(fifelse(group_lvls[-1] %in% subsector_lvls,
+                    paste0("Service subsectors (ref. = ", ref_group, ")"), "Other sectors"),
+            rep(paste0("Regions (ref. = ", ref_region, ")"), length(reg_region_lvls) - 1),
+            rep("Worker characteristics", length(worker_terms))))
+term_map[, grp := factor(grp, levels = unique(grp))]
+```
+
+```{r reg-table}
+ind <- "  "                       # two non-breaking spaces (indent within row groups)
+relabel <- function(x) {
+  m <- match(x, term_map$term)
+  ifelse(is.na(m), x, paste0(ind, term_map$label[m]))
+}
+
+base_args <- list(
+  models,
+  exponentiate = TRUE,
+  stars        = c("*" = 0.1, "**" = 0.05, "***" = 0.01),
+  coef_omit    = "Intercept",
+  fmt          = 2,
+  estimate     = "{estimate}{stars}<br>[{conf.low}, {conf.high}]",
+  statistic    = NULL
+)
+
+# group positions from RAW term names (rename happens later)
+est_raw <- do.call(modelsummary, c(base_args, output = "dataframe"))
+est_raw <- est_raw[est_raw$part == "estimates", , drop = FALSE]
+grp_of  <- term_map$grp[match(est_raw$term, term_map$term)]
+rows_of <- function(g) which(grp_of == g)
+grp_lvls <- levels(term_map$grp)
+
+fmt_cell <- function(x) {
+  has_ci <- grepl("<br>", x)                         # estimate rows only
+  x[has_ci] <- sub("<br>(.*)$", "<br><span style='font-size:85%; color:#000;'>\\1</span>", x[has_ci])
+  sig <- grepl("\\*", x)                             # bold significant estimates
+  x[sig] <- sub("(<br>)", "</strong>\\1", paste0("<strong>", x[sig]))
+  x
+}
+
+tab <- do.call(modelsummary, c(base_args, coef_rename = relabel, output = "gt")) |>
+  text_transform(locations = cells_body(), fn = fmt_cell) |>
+  fmt_markdown(columns = everything())
+# row groups: the last one added is shown on top -> add in reverse order
+for (g in rev(grp_lvls)) tab <- tab |> tab_row_group(label = g, rows = rows_of(g))
+reg_gt <- tab |>
+  tab_style(style = cell_text(v_align = "top"), locations = list(cells_stub(), cells_body())) |>
+  opt_table_font(font = c("Calibri", "sans-serif"), size = 11) |>
+  tab_options(
+    data_row.padding                 = px(5),
+    data_row.padding.horizontal      = px(5),
+    column_labels.padding            = px(0),
+    column_labels.padding.horizontal = px(0),
+    row_group.padding                = px(10),
+    row_group.font.weight            = "bold",
+    column_labels.font.weight        = "bold",
+    table.align                      = "left"
+  ) |>
+  opt_table_lines("none")
+save_gt(reg_gt, "regression_relative_intensities")
+```
+
+## Work linkages of services
+
+### Figure 9: Working hours (billions) of the service sector by receiving sector and final demand, and sending service subsector (fill), 2022.
+
+```{r enabled-work-across-sectors}
+
+ap <- datawhds[sector == "Services",
+               .(hours = sum(value, na.rm = TRUE) / 1e9),
+               .(sector, phaseout_fo, sector_fo, subsector)]
+ap[, panel := factor(fifelse(sector_fo == "Final demand", "Final demand", "Intermediate"),
+                     levels = c("Intermediate", "Final demand"))]
+
+# Three facets: totals by use (final demand and all intermediate use, absolute,
+# on one scale), intermediate use by receiving sector (absolute) and
+# intermediate use (shares of service subsectors per receiving sector).
+# Units differ between facets, so they are given in the facet titles.
+facet_lvls <- c("Total by use\n(billion hours)",
+                "Intermediate use\n(billion hours)",
+                "Intermediate use\n(share)")
+ap_sub <- rbindlist(list(
+  ap[panel == "Final demand",
+     .(value = sum(hours)), by = .(sector_fo, subsector)][, facet := facet_lvls[1]],
+  ap[panel == "Intermediate",   # all intermediate use, summed over receiving sectors
+     .(value = sum(hours)), by = .(subsector)][
+     , `:=`(sector_fo = "Intermediate use", facet = facet_lvls[1])],
+  ap[panel == "Intermediate",
+     .(value = sum(hours)), by = .(sector_fo, subsector)][, facet := facet_lvls[2]],
+  ap[panel == "Intermediate",
+     .(value = sum(hours)), by = .(sector_fo, subsector)][
+     , value := value / sum(value), by = sector_fo][, facet := facet_lvls[3]]
+), use.names = TRUE)
+ap_sub[, facet := factor(facet, levels = facet_lvls)]
+ap_sub[, sector_fo := factor(as.character(sector_fo),
+                             levels = c(sector_levels, "Final demand", "Intermediate use"))]
+
+p <- ggplot(ap_sub, aes(x = sector_fo, y = value, fill = subsector)) +
+  geom_col(position = "stack", width = 0.7) +
+  scale_fill_subsector() +
+  facet_grid2(~ facet, scales = "free", space = "free_x", independent = "y") +
+  # one y-scale per facet: percent axis for the shares facet
+  facetted_pos_scales(y = list(
+    facet != facet_lvls[3] ~ scale_y_continuous(breaks = breaks_drop_top,
+                                                expand = expansion(mult = c(0, 0.08))),
+    facet == facet_lvls[3] ~ scale_y_continuous(labels = scales::percent,
+                                                expand = expansion(mult = c(0, 0.02)))
+  )) +
+  guides(fill = guide_legend(nrow = 3, byrow = TRUE)) +
+  theme_report() +
+  theme(axis.title.y = element_blank(), panel.spacing = unit(1.5, "lines"))
+
+save_plot(p, "enabled_work_across_sectors_subsector", width = 12, height = 5.5)
+
+```
+
+
+### Data: working hours supplied to services
+
+Working hours that other sectors (and services themselves) supply to the service
+sector as inputs (direct hours of the supplying industries allocated to their
+buyers, global, 2022). Used in Figure 11 and in the section "Other".
+
+```{r inputs-to-services-data}
+ip <- datawhds[sector_fo == "Services",
+               .(hours = sum(value, na.rm = TRUE) / 1e9),
+               by = .(sector, phaseout, subsector_fo)]
+ip[, subsector_fo := factor(subsector_fo, levels = subsector_lvls)]
+ip[, sector := factor(as.character(sector), levels = sector_levels)]
+
+# facets: total of all sending sectors, by sending sector (absolute), by sending sector (shares)
+facet_lvls_in <- c("All sending sectors\n(billion hours)",
+                   "By sending sector\n(billion hours)",
+                   "By sending sector\n(share)")
+ip_sub <- rbindlist(list(
+  ip[, .(value = sum(hours)), by = .(subsector_fo)][, `:=`(x = "All sectors", facet = facet_lvls_in[1])],
+  ip[, .(value = sum(hours)), by = .(x = sector, subsector_fo)][, facet := facet_lvls_in[2]],
+  ip[, .(value = sum(hours)), by = .(x = sector, subsector_fo)][
+     , value := value / sum(value), by = x][, facet := facet_lvls_in[3]]
+), use.names = TRUE)
+ip_sub[, x := factor(as.character(x), levels = c("All sectors", sector_levels))]
+ip_sub[, facet := factor(facet, levels = facet_lvls_in)]
+```
+
+
+### Data: first-order links of services (hours and emissions)
+
+Complements to Figure 9, all global, 2022, in the same layout (total, by sector,
+shares by sector; stacked by service subsector):
+
+- Figure 10: *enabled* first-order emissions of services, i.e. emissions **in the
+  receiving sectors**, attributed to the service inputs they buy (output side, as Figure 9).
+- Figure 11: working hours supplied **to** services, by sending sector (input side).
+- Figure 12: *embodied* first-order emissions of services' inputs, i.e. direct
+  emissions **in the sending sectors**, attributed to the inputs bought by services.
+
+First-order covers only the direct supplier-buyer link, not the whole supply
+chain (coverage below the chunk).
+
+```{r first-order-emissions-data}
+# global first-order supplier x buyer emission matrices (kg CO2e -> Mt)
+link_file <- file.path(data_dir, "link_supplier_buyer_first_order",
+                       paste0("Link-supplier-buyer_first_order_", max_year, ".xlsx"))
+fo_em <- rbindlist(lapply(c("Upstream emissions", "Downstream emissions"), function(sh)
+  read_matrix(link_file, sh)[, variable := sh]))
+fo_em <- add_sectors(fo_em, "industry")                       # supplying industry
+fo_em <- add_sectors(fo_em, "industry_fo", suffix = "_fo")    # buying industry
+fo_em[, value := value / 1e9]
+
+# embodied: rows = sending (supplying) industries, columns = service buyers
+em_fo <- fo_em[variable == "Upstream emissions" & sector_fo == "Services",
+               .(value = sum(value, na.rm = TRUE)), by = .(x = sector, subsector = subsector_fo)]
+# enabled: rows = service suppliers, columns = receiving (buying) industries
+en_fo <- fo_em[variable == "Downstream emissions" & sector == "Services",
+               .(value = sum(value, na.rm = TRUE)), by = .(x = sector_fo, subsector)]
+# hours supplied to services by sending sector (from the chunk "inputs-to-services-data")
+hr_in <- ip[, .(value = sum(hours)), by = .(x = sector, subsector = subsector_fo)]
+em_fo[, subsector := factor(as.character(subsector), levels = subsector_lvls)]
+en_fo[, subsector := factor(as.character(subsector), levels = subsector_lvls)]
+hr_in[, subsector := factor(as.character(subsector), levels = subsector_lvls)]
+
+# coverage: first-order as share of the total enabled / embodied emissions of services
+cov_enabled  <- en_fo[, sum(value)] / data[sector == "Services" & variable == "em_ds_tot", sum(value, na.rm = TRUE)]
+cov_embodied <- em_fo[, sum(value)] / data[sector == "Services" & variable == "em_us_tot", sum(value, na.rm = TRUE)]
+
+# layout of Figure 9: total | by sector (absolute) | by sector (shares), stacked by service subsector
+fig9_layout <- function(d, unit, by_label) {
+  lv <- c(paste0("Total\n(", unit, ")"), paste0(by_label, "\n(", unit, ")"), paste0(by_label, "\n(share)"))
+  dd <- rbindlist(list(
+    d[, .(value = sum(value)), by = .(subsector)][, `:=`(x = "All sectors", facet = lv[1])],
+    d[, .(value = sum(value)), by = .(x, subsector)][, facet := lv[2]],
+    d[, .(value = sum(value)), by = .(x, subsector)][, value := value / sum(value), by = x][, facet := lv[3]]
+  ), use.names = TRUE)
+  dd[, x := factor(as.character(x), levels = c("All sectors", sector_levels))]
+  dd[, facet := factor(facet, levels = lv)]
+  ggplot(dd, aes(x = x, y = value, fill = subsector)) +
+    geom_col(position = "stack", width = 0.7) +
+    scale_fill_subsector() +
+    facet_grid2(~ facet, scales = "free", space = "free_x", independent = "y") +
+    facetted_pos_scales(y = list(
+      facet != lv[3] ~ scale_y_continuous(breaks = breaks_drop_top, expand = expansion(mult = c(0, 0.08))),
+      facet == lv[3] ~ scale_y_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.02)))
+    )) +
+    guides(fill = guide_legend(nrow = 3, byrow = TRUE)) +
+    theme_report() +
+    theme(axis.title.y = element_blank(), panel.spacing = unit(1.5, "lines"))
+}
+```
+
+Coverage: first-order embodied emissions are `r round(100 * cov_embodied)`% of the
+total embodied emissions of services, first-order enabled emissions are
+`r round(100 * cov_enabled)`% of the total enabled emissions (Table 2); the
+remainder occurs further along the supply chains.
+
+### Figure 10: Enabled first-order emissions of services (Mt CO~2~e), by receiving sector (where they occur) and enabling service subsector (fill), 2022.
+
+```{r enabled-first-order-by-receiving-sector}
+save_plot(fig9_layout(en_fo, "Mt CO₂e", "Receiving sector"),
+          "enabled_first_order_by_receiving_sector", width = 12, height = 6)
+```
+
+### Figure 11: Working hours (billions) supplied to the service sector, by sending sector and receiving service subsector (fill), 2022.
+
+```{r inputs-hours-by-sending-sector}
+save_plot(fig9_layout(hr_in, "billion hours", "Sending sector"),
+          "hours_supplied_to_services_by_sending_sector", width = 12, height = 6)
+```
+
+### Figure 12: Embodied first-order emissions of services' inputs (Mt CO~2~e), by sending sector (where they occur) and receiving service subsector (fill), 2022.
+
+```{r embodied-first-order-by-sending-sector}
+save_plot(fig9_layout(em_fo, "Mt CO₂e", "Sending sector"),
+          "embodied_first_order_by_sending_sector", width = 12, height = 6)
+```
+
+## Classifications
+
+### Table 4: Sector classification
+
+```{r tab-sector-classification}
+tab <- data[, .(industry, sector, subsector, phaseout)][order(sector, subsector, industry, phaseout), unique(.SD)][
+  , .(Industry = paste0(industry, collapse = ", ")),
+  .(Sector = sector, Subsector = subsector, Phaseout = fifelse(is.na(phaseout), "", phaseout))]
+clipr_table(tab)   # copy to clipboard (only if `clipboard <- TRUE`, macOS)
+kable_save(tab)
+```
+
+
+### Table 5: Region classification
+
+```{r tab-region-classification}
+tab <- data[, .(region, country_label)][order(region, country_label), unique(.SD)][
+  , .(Country = paste0(country_label, collapse = ", ")), .(Region = region)]
+clipr_table(tab)   # copy to clipboard (only if `clipboard <- TRUE`, macOS)
+kable_save(tab)
+```
+
+# Other
+
+All further figures and tables. Files are saved in `plots/services/other/`,
+numbered A1, A2, ...
+
+```{r part-setup-Other}
+# figures and tables of this part are saved in other/ (inside plots/services/)
+out_dir <- file.path(plot_dir, "other")
+dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+.ctr$prefix <- "A"; .ctr$fig <- 0; .ctr$tab <- 0
+```
+
+## Service work and emissions
+
+### Share of working hours in phase-out industries, by sector, 2022.
+
+```{r share-of-phaseout}
+
+ap <- data[variable == "em_dir_tot",
+           .(wh_total = sum(wh_hrs, na.rm = TRUE)),
+           by = .(sector, phaseout)][!wh_total < 0]
+ap[, phaseout := as_phaseout(phaseout)]
+
+p <- ggplot(ap, aes(x = sector, y = wh_total, fill = phaseout)) +
+  geom_col(position = "fill", width = 0.7) +
+  scale_fill_phaseout() +
+  scale_y_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.02))) +
+  guides(fill = guide_legend(reverse = TRUE)) +
+  ylab("Share of working hours") +
+  theme_report()
+
+save_plot(p, "share_of_phaseout")
+
+```
+
+
+### Emission-weighted working hours by approach and actual working hours (billions), by sector, 2022.
+
+```{r relative-work-hours-intense}
+
+# one row per industry-country (variable == "em_dir_tot") -> each hour is counted once
+wh_total_global <- data[variable == "em_dir_tot", sum(wh_hrs, na.rm = TRUE)]
+
+# emission-weighted hours: global hours distributed by each sector's share of emissions
+agg_em <- data[grepl("_tot", variable),
+               .(emissions = sum(value, na.rm = TRUE)),
+               by = .(sector, variable = variable_label)]
+agg_em[, total_emissions := sum(emissions), by = variable]
+agg_em[, wh_em_weighted := wh_total_global * (emissions / total_emissions)]
+
+agg_orig <- data[variable == "em_dir_tot",
+                 .(wh_em_weighted = sum(wh_hrs, na.rm = TRUE)),
+                 by = .(sector)]
+agg_orig[, variable := "Working hours"]
+
+ap <- rbindlist(list(
+  agg_em[, .(sector, variable = as.character(variable), wh_em_weighted)],
+  agg_orig[, .(sector, variable, wh_em_weighted)]
+))
+ap[, variable := factor(variable, levels = c(varlab_lvls, "Working hours"))]
+ap[, panel := factor(fifelse(variable == "Working hours", "b) Working hours", "a) Emission-weighted working hours"))]
+
+p <- ggplot(ap, aes(x = variable, y = wh_em_weighted / 1e9, fill = sector, alpha = variable)) +
+  geom_col(width = 0.7) +
+  scale_fill_sector() +
+  scale_alpha_manual(values = c(setNames(rep(1, length(varlab_lvls)), varlab_lvls), `Working hours` = 0.75)) +
+  facet_grid(~ panel, space = "free_x", scales = "free") +
+  ylab("Working hours (billions)") +
+  scale_y_continuous(breaks = breaks_drop_top, expand = expansion(mult = c(0, 0.08))) +
+  guides(alpha = "none", fill = guide_legend(nrow = 1)) +
+  theme_report()
+
+save_plot(p, "relative_work_hours_intense")
+
+```
+
+
+### Emission-weighted working hours by approach and actual working hours (billions), by service subsector, 2022.
+
+```{r relative-work-hours-intense-services}
+
+wh_total_services <- data[variable == "em_dir_tot" & sector == "Services", sum(wh_hrs, na.rm = TRUE)]
+
+agg_em <- data[grepl("_tot", variable) & sector == "Services",
+               .(emissions = sum(value, na.rm = TRUE)),
+               by = .(subsector, variable = variable_label)]
+agg_em[, total_emissions := sum(emissions), by = variable]
+agg_em[, wh_em_weighted := wh_total_services * (emissions / total_emissions)]
+
+agg_orig <- data[variable == "em_dir_tot" & sector == "Services",
+                 .(wh_em_weighted = sum(wh_hrs, na.rm = TRUE)),
+                 by = .(subsector)]
+agg_orig[, variable := "Working hours"]
+
+ap <- rbindlist(list(
+  agg_em[, .(subsector, variable = as.character(variable), wh_em_weighted)],
+  agg_orig[, .(subsector, variable, wh_em_weighted)]
+))
+ap[, variable := factor(variable, levels = c(varlab_lvls, "Working hours"))]
+ap[, panel := factor(fifelse(variable == "Working hours", "b) Working hours", "a) Emission-weighted working hours"))]
+
+p <- ggplot(ap, aes(x = variable, y = wh_em_weighted / 1e9, fill = subsector)) +
+  geom_col(position = "stack", width = 0.7) +
+  scale_fill_subsector() +
+  facet_grid(~ panel, space = "free_x", scales = "free") +
+  ylab("Working hours (billions)") +
+  scale_y_continuous(breaks = breaks_drop_top, expand = expansion(mult = c(0, 0.08))) +
+  guides(fill = guide_legend(nrow = 3, byrow = TRUE)) +
+  theme_report()
+
+save_plot(p, "relative_work_hours_intense_services")
+
+```
+
+
+### Shares of service subsectors in emissions by approach (a) and in working hours (b), by region, 2022.
+
+```{r overview-subsector-region}
+
+# Aggregate emissions for last year only
+agg_em <- data[grepl("_tot", variable) & sector == "Services",
+               .(value = sum(value, na.rm = TRUE) / 1000),
+               by = .(subsector, region, variable = variable_label)]
+
+# Aggregate working hours for last year only
+agg_wh <- data[variable == "em_dir_tot" & sector == "Services",
+               .(value = sum(wh_hrs, na.rm = TRUE) / 1e9,
+                 variable = factor("Working hours")),
+               by = .(subsector, region)]
+
+# Panel b: working hours, share by subsector, one bar per region
+p1 <- ggplot(agg_wh, aes(x = region, y = value, fill = subsector)) +
+  geom_col(position = "fill", width = 0.7) +
+  scale_fill_subsector() +
+  scale_y_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.02))) +
+  ggtitle("b) Working hours") +
+  theme_report() +
+  theme(axis.title.y = element_blank())
+
+# Panel a: emissions, share by subsector per approach, one facet per region
+p2 <- ggplot(agg_em, aes(x = variable, y = value, fill = subsector)) +
+  geom_col(position = "fill", width = 0.7) +
+  facet_wrap(~ region, nrow = 1, labeller = label_wrap_gen(width = 14)) +
+  scale_fill_subsector() +
+  scale_y_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.02))) +
+  ggtitle("a) Emissions by approach") +
+  theme_report() +
+  theme(axis.title.y = element_blank())
+
+# Combine plots (one shared legend)
+combined_plot <-
+  p2 + guides(fill = guide_legend(nrow = 3, byrow = TRUE)) +
+  p1 + guides(fill = guide_legend(nrow = 3, byrow = TRUE)) +
+  plot_layout(widths = c(4, 1.2), guides = "collect") &
+  theme(legend.position = "bottom")
+
+
+save_plot(combined_plot, "overview_subsector_region", width = 14, height = 7)
+
+```
+
+
+### Service subsectors in emissions by approach and in working hours, by region, 2022: (a) shares.
+
+```{r overview-approach-region-share}
+save_plot(overview_plot("share"), "overview_approach_region_share", width = 14, height = 6.5)
+```
+
+
+### Service subsectors in working hours by gender, by region, 2022: (b) absolute and (c) deviation of shares from the global mean.
+
+As panels (b) and (c) above, but for working hours of women and men (EXIOBASE
+working hours by gender, all skill levels). Panel (c): share of the subsector
+in the region's service hours of women (men) minus its global share for women
+(men), in percentage points.
+
+```{r overview-gender-region-data}
+gw <- data[variable == "em_dir_tot" & sector == "Services",
+           .(subsector, region,
+             Women = rowSums(cbind(wh_lf, wh_mf, wh_hf), na.rm = TRUE),
+             Men   = rowSums(cbind(wh_lm, wh_mm, wh_hm), na.rm = TRUE))]
+gw <- melt(gw, id.vars = c("subsector", "region"), variable.name = "gender", value.name = "value")
+gw <- gw[, .(value = sum(value) / 1e9), by = .(subsector, region, gender)]
+gw[, gender := factor(gender, levels = c("Women", "Men"))]
+gw[, share := value / sum(value), by = .(region, gender)]
+gw[, share_global := sum(value), by = .(subsector, gender)]
+gw[, share_global := share_global / sum(value), by = .(gender)]
+gw[, deviation := (share - share_global) * 100]
+
+gender_plot <- function(type) {
+  yvar <- if (type == "absolute") "value" else "deviation"
+  p <- ggplot(gw, aes(x = region, y = .data[[yvar]], fill = subsector))
+  if (type == "deviation") p <- p + geom_hline(yintercept = 0, colour = "grey40", linewidth = 0.3)
+  p + geom_col(position = "stack", width = 0.7) +
+    facet_wrap(~ gender, nrow = 1) +
+    scale_fill_subsector() +
+    scale_y_continuous(breaks = if (type == "absolute") breaks_drop_top else waiver(),
+                       expand = expansion(mult = if (type == "absolute") c(0, 0.08) else 0.05)) +
+    labs(y = if (type == "absolute") "Working hours (billions)" else "Deviation from global share (pp)") +
+    guides(fill = guide_legend(nrow = 3, byrow = TRUE)) +
+    theme_report()
+}
+```
+
+#### (b) Absolute
+
+```{r overview-gender-region-absolute}
+save_plot(gender_plot("absolute"), "overview_gender_region_absolute", width = 11, height = 6.5)
+```
+
+#### (c) Deviation from the global mean
+
+```{r overview-gender-region-deviation}
+save_plot(gender_plot("deviation"), "overview_gender_region_deviation", width = 11, height = 6.5)
+```
+
+
+### Emission intensity of women's and men's service work relative to the global subsector mean (heatmap), by subsector and region, 2022.
+
+As heatmap (d), with each subsector split by gender. EXIOBASE gives one
+emission intensity per industry and country, so within an industry-country
+cell women's and men's hours have the same intensity. Gender-specific
+intensities differ only because women and men work in different industries
+and countries within a subsector and region: each is the hours-weighted mean
+of the cell intensities, using women's (men's) hours as weights. The ratio is
+relative to the subsector's global intensity of all workers (as in (d)); log~2~
+colour scale, capped at 1/8 and 8. Cells with less than 0.5 billion hours of the
+respective gender are shown in grey.
+
+```{r intensity-ratio-heatmap-gender-data}
+min_hours_bn_gender <- 0.5   # gender-specific cells below this (billion hours) are greyed out
+
+hg <- data[sector == "Services" & variable_label %in% varlab_lvls & wh_hrs > 0,
+           .(subsector, region, approach = variable_label,
+             emissions = fifelse(is.na(value), 0, value), wh = wh_hrs,
+             Women = rowSums(cbind(wh_lf, wh_mf, wh_hf), na.rm = TRUE),
+             Men   = rowSums(cbind(wh_lm, wh_mm, wh_hm), na.rm = TRUE))]
+hg[, int_cell := emissions / wh]                      # intensity of the industry-country cell
+hg <- melt(hg, measure.vars = c("Women", "Men"), variable.name = "gender", value.name = "wh_g")
+hg <- hg[, .(em_g = sum(int_cell * wh_g), wh_g = sum(wh_g)), by = .(subsector, region, approach, gender)]
+hg[, intensity := em_g / wh_g]
+hg <- merge(hg, unique(ir[, .(subsector, approach, intensity_global)]), by = c("subsector", "approach"))
+hg[, ratio := intensity / intensity_global]
+hg[, log2_ratio := fifelse(wh_g / 1e9 >= min_hours_bn_gender & is.finite(ratio) & ratio > 0,
+                           log2(ratio), NA_real_)]
+hg[, label := fifelse(is.na(log2_ratio), "",
+                      fifelse(ratio < 10, sprintf("%.1f", ratio), sprintf("%.0f", ratio)))]
+hg[, `:=`(approach  = factor(approach, levels = varlab_lvls),
+          subsector = factor(subsector, levels = subsector_lvls),
+          gender    = factor(gender, levels = c("Women", "Men")))]
+```
+
+```{r intensity-ratio-heatmap-gender}
+p <- ggplot(hg, aes(x = region, y = gender, fill = log2_ratio)) +
+  geom_tile(colour = "white", linewidth = 0.4) +
+  geom_text(aes(label = label), size = 2.2, colour = "grey15") +
+  facet_grid(subsector ~ approach, switch = "y",
+             labeller = labeller(subsector = label_wrap_gen(width = 22))) +
+  scale_y_discrete(limits = c("Men", "Women")) +        # women on top within each subsector
+  scale_fill_gradient2(low = "#2166AC", mid = "#F7F7F7", high = "#B2182B", midpoint = 0,
+                       limits = c(-3, 3), oob = scales::squish, na.value = "grey85",
+                       breaks = -3:3, labels = c("1/8", "1/4", "1/2", "1", "2", "4", "8"),
+                       name = "Intensity relative to\nglobal subsector mean\n(all workers)") +
+  theme_report() +
+  theme(axis.title.y       = element_blank(),
+        axis.line.x        = element_blank(),
+        axis.text.y        = element_text(size = 7),
+        strip.placement    = "outside",
+        strip.text.y.left  = element_text(angle = 0, hjust = 1, face = "bold", size = 8),
+        legend.title       = element_text(size = 9),
+        legend.key.width   = unit(1.5, "cm"),
+        panel.spacing.x    = unit(1, "lines"),
+        panel.spacing.y    = unit(0.25, "lines"))
+
+save_plot(p, "intensity_ratio_heatmap_region_subsector_gender", width = 15, height = 14)
+```
+
+
+
+### Direct vs. embodied, enabled and work-life intensities
+
+#### Emission intensities (kg CO~2~e/hour) of service subsectors by region: direct (x) vs. embodied, enabled and work-life (y), 2022.
+
+One point per service subsector and region; colour = subsector, shape = region.
+The dashed line marks y = x (equal intensity). The figure is shown in four
+variants: linear and log~10~ axes, each with and without point size scaled to
+working hours. Work-life intensity reflects wages per hour and the country's
+consumption-based emissions rather than the subsector's own production.
+
+```{r scatter-intensity-data}
+
+# intensity per subsector x region x approach = total emissions / total hours (kg CO2e/hour)
+sc <- data[sector == "Services" & variable_label %in% c("Direct", "Embodied", "Enabled", "Work-life"),
+           .(emissions = sum(value, na.rm = TRUE), wh = sum(wh_hrs, na.rm = TRUE)),
+           by = .(subsector, region, variable_label)]
+sc[, intensity := emissions / wh * 1e9]
+
+# x = direct intensity, y = the other three approaches (one facet each)
+sc_wide <- dcast(sc, subsector + region ~ variable_label, value.var = "intensity")
+sc_wide <- merge(sc_wide, sc[variable_label == "Direct", .(subsector, region, wh)],
+                 by = c("subsector", "region"))
+sc_long <- melt(sc_wide, id.vars = c("subsector", "region", "wh", "Direct"),
+                measure.vars = c("Embodied", "Enabled", "Work-life"),
+                variable.name = "approach", value.name = "y")
+sc_long[, approach := factor(approach, levels = c("Embodied", "Enabled", "Work-life"))]
+
+# point shapes for the 8 regions (4 filled, 4 open)
+region_shapes <- setNames(c(16, 17, 15, 18, 1, 2, 0, 5), region_lvls)
+
+# log  : log10 axes (points with intensity <= 0 are dropped, as they cannot be shown)
+# sized: point area proportional to the working hours of the subsector-region
+scatter_plot <- function(log = FALSE, sized = FALSE) {
+  d <- if (log) sc_long[Direct > 0 & y > 0] else copy(sc_long)
+  p <- ggplot(d, aes(x = Direct, y = y, colour = subsector, shape = region)) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey60", linewidth = 0.3) +
+    facet_wrap(~ approach, ncol = 1, scales = "free_y", strip.position = "top") +
+    scale_colour_subsector() +
+    scale_shape_manual(values = region_shapes) +
+    labs(x = "Direct (kg CO₂e/hour)", y = "Intensity (kg CO₂e/hour)", colour = NULL, shape = NULL) +
+    theme_report() +
+    theme(aspect.ratio      = 1,
+          axis.title.x      = element_text(),
+          axis.text.x       = element_text(angle = 0, hjust = 0.5),
+          axis.line.y       = element_line(color = "grey50", linewidth = 0.3),
+          panel.grid.major  = element_line(colour = "grey92", linewidth = 0.3),
+          legend.box        = "vertical",
+          legend.title      = element_text(size = 9),
+          panel.spacing     = unit(1.5, "lines")) +
+    guides(colour = guide_legend(nrow = 4, byrow = TRUE, override.aes = list(size = 3)),
+           shape  = guide_legend(nrow = 2, byrow = TRUE, override.aes = list(size = 3)))
+  p <- if (sized) {
+    p + geom_point(aes(size = wh / 1e9), alpha = 0.8) +
+      scale_size_area(max_size = 7, name = "Working hours (billions)")
+  } else {
+    p + geom_point(size = 2.5, alpha = 0.85)
+  }
+  if (log) {
+    p <- p + scale_x_log10(labels = scales::label_number(drop0trailing = TRUE)) +
+      scale_y_log10(labels = scales::label_number(drop0trailing = TRUE))
+  }
+  p
+}
+
+```
+
+##### Linear axes
+
+```{r scatter-intensity-linear}
+save_plot(scatter_plot(log = FALSE, sized = FALSE), "scatter_intensity_direct_linear", width = 8, height = 17)
+```
+
+##### Linear axes, point size = working hours
+
+```{r scatter-intensity-linear-sized}
+save_plot(scatter_plot(log = FALSE, sized = TRUE), "scatter_intensity_direct_linear_sized", width = 8, height = 17.5)
+```
+
+##### Log axes
+
+```{r scatter-intensity-log}
+save_plot(scatter_plot(log = TRUE, sized = FALSE), "scatter_intensity_direct_log", width = 8, height = 17)
+```
+
+##### Log axes, point size = working hours
+
+```{r scatter-intensity-log-sized}
+save_plot(scatter_plot(log = TRUE, sized = TRUE), "scatter_intensity_direct_log_sized", width = 8, height = 17.5)
+```
+
+#### Emission intensities (kg CO~2~e/hour) of service subsectors: North America (x) vs. India (y), by approach, 2022.
+
+One point per service subsector; colour = subsector. The dashed line marks
+y = x (equal intensity in both regions); x- and y-axis have the same range in
+each panel. Shown with linear and log~10~ axes. Subsectors without working
+hours in one of the two regions (no intensity) are not shown.
+
+```{r scatter-na-india-data}
+
+pair <- dcast(sc[region %in% c("North America", "India")],
+              subsector + variable_label ~ region, value.var = "intensity")
+setnames(pair, c("North America", "India"), c("na", "india"))
+pair[, approach := factor(variable_label, levels = varlab_lvls)]
+
+pair_plot <- function(log = FALSE) {
+  d <- pair[is.finite(na) & is.finite(india)]
+  if (log) d <- d[na > 0 & india > 0]
+  # same range on x and y in each panel, so that y = x is the diagonal
+  lim <- d[, .(v = range(c(na, india))), by = approach]
+  p <- ggplot(d, aes(x = na, y = india, colour = subsector)) +
+    geom_blank(data = lim, aes(x = v, y = v), inherit.aes = FALSE) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey60", linewidth = 0.3) +
+    geom_point(size = 3, alpha = 0.9) +
+    facet_wrap(~ approach, ncol = 1, scales = "free") +
+    scale_colour_subsector() +
+    labs(x = "North America (kg CO₂e/hour)", y = "India (kg CO₂e/hour)", colour = NULL) +
+    theme_report() +
+    theme(aspect.ratio      = 1,
+          axis.title.x      = element_text(),
+          axis.text.x       = element_text(angle = 0, hjust = 0.5),
+          axis.line.y       = element_line(color = "grey50", linewidth = 0.3),
+          panel.grid.major  = element_line(colour = "grey92", linewidth = 0.3),
+          panel.spacing     = unit(1.5, "lines")) +
+    guides(colour = guide_legend(nrow = 4, byrow = TRUE, override.aes = list(size = 3)))
+  if (log) {
+    p <- p + scale_x_log10(labels = scales::label_number(drop0trailing = TRUE)) +
+      scale_y_log10(labels = scales::label_number(drop0trailing = TRUE))
+  }
+  p
+}
+
+```
+
+##### Linear axes
+
+```{r scatter-na-india-linear}
+save_plot(pair_plot(log = FALSE), "scatter_intensity_na_india_linear", width = 7, height = 21)
+```
+
+##### Log axes
+
+```{r scatter-na-india-log}
+save_plot(pair_plot(log = TRUE), "scatter_intensity_na_india_log", width = 7, height = 21)
+```
+
+#### Emission intensities (kg CO~2~e/hour) of service subsectors: all pairs of regions, by approach, 2022.
+
+Scatter-plot matrix per approach: each panel compares two regions (column
+region on x, row region on y); one point per service subsector, colour =
+subsector; dashed line = y = x. Only the lower triangle is shown (each pair
+once). Within each approach all panels share the same axis range, so panels
+are directly comparable. Shown with linear and log~10~ axes.
+
+```{r scatter-matrix-regions-data}
+
+si <- sc[is.finite(intensity),
+         .(subsector, approach = as.character(variable_label),
+           region = as.character(region), intensity)]
+pm <- merge(si[, .(subsector, approach, rx = region, x = intensity)],
+            si[, .(subsector, approach, ry = region, y = intensity)],
+            by = c("subsector", "approach"), allow.cartesian = TRUE)
+pm <- pm[match(rx, region_lvls) < match(ry, region_lvls)]   # lower triangle: each pair once
+pm[, rx := factor(rx, levels = region_lvls[-length(region_lvls)])]
+pm[, ry := factor(ry, levels = region_lvls[-1])]
+
+pairs_plot <- function(appr, log = FALSE) {
+  d <- pm[approach == appr]
+  if (log) d <- d[x > 0 & y > 0]
+  lim <- range(c(d$x, d$y))
+  p <- ggplot(d, aes(x = x, y = y, colour = subsector)) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey60", linewidth = 0.3) +
+    geom_point(size = 1.8, alpha = 0.9) +
+    facet_grid(ry ~ rx, labeller = label_wrap_gen(width = 14)) +
+    scale_colour_subsector() +
+    labs(title = paste0(appr, " emission intensity (kg CO₂e/hour)"),
+         x = "Column region", y = "Row region", colour = NULL) +
+    theme_report(base_size = 9) +
+    theme(aspect.ratio     = 1,
+          axis.title.x     = element_text(),
+          axis.text.x      = element_text(angle = 45, hjust = 1, size = 6.5),
+          axis.text.y      = element_text(size = 6.5),
+          axis.line.y      = element_line(color = "grey50", linewidth = 0.3),
+          panel.grid.major = element_line(colour = "grey92", linewidth = 0.3),
+          panel.spacing    = unit(0.6, "lines"),
+          strip.text       = element_text(size = 8, face = "bold"),
+          plot.title       = element_text(size = 12, face = "bold", hjust = 0.5)) +
+    guides(colour = guide_legend(nrow = 3, byrow = TRUE, override.aes = list(size = 3)))
+  if (log) {
+    p + scale_x_log10(limits = lim, labels = scales::label_number(drop0trailing = TRUE)) +
+      scale_y_log10(limits = lim, labels = scales::label_number(drop0trailing = TRUE))
+  } else {
+    p + scale_x_continuous(limits = lim) + scale_y_continuous(limits = lim)
+  }
+}
+
+```
+
+##### Embodied
+
+```{r scatter-matrix-embodied}
+save_plot(pairs_plot("Embodied", log = FALSE), "scatter_matrix_regions_embodied_linear", width = 14, height = 15)
+save_plot(pairs_plot("Embodied", log = TRUE),  "scatter_matrix_regions_embodied_log",    width = 14, height = 15)
+```
+
+##### Direct
+
+```{r scatter-matrix-direct}
+save_plot(pairs_plot("Direct", log = FALSE), "scatter_matrix_regions_direct_linear", width = 14, height = 15)
+save_plot(pairs_plot("Direct", log = TRUE),  "scatter_matrix_regions_direct_log",    width = 14, height = 15)
+```
+
+##### Enabled
+
+```{r scatter-matrix-enabled}
+save_plot(pairs_plot("Enabled", log = FALSE), "scatter_matrix_regions_enabled_linear", width = 14, height = 15)
+save_plot(pairs_plot("Enabled", log = TRUE),  "scatter_matrix_regions_enabled_log",    width = 14, height = 15)
+```
+
+##### Work-life
+
+```{r scatter-matrix-worklife}
+save_plot(pairs_plot("Work-life", log = FALSE), "scatter_matrix_regions_worklife_linear", width = 14, height = 15)
+save_plot(pairs_plot("Work-life", log = TRUE),  "scatter_matrix_regions_worklife_log",    width = 14, height = 15)
+```
+
+
+## Regression analysis
+
+### Coefficient plots
+
+Exponentiated coefficients with 95% confidence intervals (log scale; 1 = same
+intensity as the reference category). (a) all approaches in one plot
+(`modelsummary::modelplot`), (b) one panel per approach and group of variables.
+
+```{r reg-coefplot-all, fig.height = 12}
+model_cols <- c(varlab_cols, Total = "black")
+p <- modelplot(models, exponentiate = TRUE, coef_omit = "Intercept",
+               coef_map = setNames(term_map$label, term_map$term)) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey50", linewidth = 0.3) +
+  scale_x_log10() +
+  scale_colour_manual(values = model_cols, breaks = ind_order) +
+  labs(x = "Relative emission intensity (exponentiated coefficient, log scale)", y = NULL, colour = NULL) +
+  theme_report() +
+  theme(axis.title.x       = element_text(),
+        axis.text.x        = element_text(angle = 0, hjust = 0.5),
+        panel.grid.major.y = element_line(colour = "grey92", linewidth = 0.3))
+save_plot(p, "regression_coefplot_all", width = 9, height = 12)
+```
+
+```{r reg-coefplot-by-approach}
+cp <- as.data.table(modelplot(models, exponentiate = TRUE, coef_omit = "Intercept", draw = FALSE))
+cp <- merge(cp, term_map, by = "term")
+cp[, label := factor(label, levels = rev(term_map$label))]   # table order, top to bottom
+cp[, model := factor(model, levels = ind_order)]
+
+p <- ggplot(cp, aes(x = estimate, y = label, colour = model)) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey50", linewidth = 0.3) +
+  geom_pointrange(aes(xmin = conf.low, xmax = conf.high), size = 0.25, linewidth = 0.4) +
+  facet_grid(grp ~ model, scales = "free", space = "free_y",
+             labeller = labeller(grp = label_wrap_gen(width = 20))) +
+  scale_x_log10() +
+  scale_colour_manual(values = model_cols, guide = "none") +
+  labs(x = "Relative emission intensity (exponentiated coefficient, log scale)", y = NULL) +
+  theme_report() +
+  theme(axis.title.x       = element_text(),
+        axis.text.x        = element_text(angle = 0, hjust = 0.5, size = 7),
+        axis.line.y        = element_line(colour = "grey50", linewidth = 0.3),
+        panel.grid.major.y = element_line(colour = "grey92", linewidth = 0.3),
+        strip.text.y       = element_text(angle = 0, hjust = 0, face = "bold"),
+        panel.spacing      = unit(0.8, "lines"))
+save_plot(p, "regression_coefplot_by_approach", width = 14, height = 10)
+```
+
+
+## Country typology (clustering)
+
+Clustering of the 49 EXIOBASE countries/regions by the emission intensity of
+their **services** (kg CO~2~e/hour) for the four approaches (Embodied, Direct,
+Enabled, Work-life), 2022. Each country counts equally (typology of countries).
+Inputs are log-transformed and standardised, so all four approaches have equal
+weight. The number of clusters is chosen with standard criteria (average
+silhouette width, gap statistic, elbow of the within-cluster sum of squares,
+majority vote of the `NbClust` indices) and the Ward dendrogram. The number of
+Four solutions are shown: (A) 5 clusters, chosen from the Ward dendrogram
+(`k_fixed`), (B) the number of clusters selected automatically by these
+criteria (`k_auto`), and for comparison (C) 3 and (D) 4 clusters. The main method is Ward's hierarchical clustering
+(`cluster_method`), checked against k-medoids
+(PAM) and by bootstrap stability. Per cluster, 1-2 archetypical countries are
+proposed: the medoid (member with the smallest sum of distances to the other
+members) and the member with the highest silhouette width. The five
+Rest-of-World aggregates are included in the clustering but are not chosen as
+archetypes. A robustness check gives each of the 8 regions equal total weight
+(as 30 of the 49 units are in EU+).
+
+```{r cluster-data}
+
+k_max      <- 8                                   # largest number of clusters tested
+k_fixed <- 5                                      # solution A: number of clusters fixed (chosen from the Ward dendrogram)
+                                                  # solution B uses the number selected by the criteria (k_auto)
+cluster_method <- "ward"                          # main method: "ward" (Ward.D2) or "pam" (k-medoids)
+row_codes  <- c("WA", "WL", "WE", "WF", "WM")     # Rest-of-World aggregates (no archetypes)
+set.seed(42)
+
+# services intensity per country and approach (kg CO2e/hour)
+cl_in <- data[sector == "Services" & variable_label %in% varlab_lvls,
+              .(emissions = sum(value, na.rm = TRUE), wh = sum(wh_hrs, na.rm = TRUE)),
+              by = .(country, country_label, region, approach = variable_label)]
+cl_in[, intensity := emissions / wh * 1e9]
+X <- dcast(cl_in, country + country_label + region ~ approach, value.var = "intensity")
+setcolorder(X, c("country", "country_label", "region", varlab_lvls))
+stopifnot(all(as.matrix(X[, ..varlab_lvls]) > 0))   # log requires positive intensities
+
+# log-transform and standardise (z-scores) -> equal weight of the four approaches
+Z <- scale(log(as.matrix(X[, ..varlab_lvls])))
+rownames(Z) <- X$country
+D <- dist(Z)                                       # Euclidean distances
+```
+
+### Data check
+
+Service working hours per country and their share in all working hours, with
+the four services intensities. Countries with an unusual share of service
+hours (outside 1.5 x IQR) or with extreme intensities (|z| > 3 on the log
+scale) are flagged: their service hours or intensities may be affected by the
+allocation of hours in EXIOBASE and should be checked before interpreting
+their cluster membership.
+
+```{r cluster-data-check}
+wh_all <- data[variable == "em_dir_tot", .(wh_all = sum(wh_hrs, na.rm = TRUE)), by = country]
+chk <- merge(X, cl_in[approach == "Direct", .(country, wh_serv = wh)], by = "country")
+chk <- merge(chk, wh_all, by = "country")
+chk[, serv_share := wh_serv / wh_all]
+q <- quantile(chk$serv_share, c(0.25, 0.75)); iqr <- diff(q)
+chk[, flag_share := serv_share < q[1] - 1.5 * iqr | serv_share > q[2] + 1.5 * iqr]
+zmax <- apply(abs(Z), 1, max)
+chk[, flag_z := zmax[country] > 3]
+chk[, flag := fifelse(flag_share | flag_z,
+                      paste(c("share", "intensity")[c(flag_share, flag_z)], collapse = ", "), ""),
+    by = country]
+
+chk[order(serv_share),
+    .(Country = country_label, Region = region,
+      `Service hours (bn)` = round(wh_serv / 1e9, 1),
+      `Share of all hours` = scales::percent(serv_share, accuracy = 1),
+      Embodied = round(Embodied, 2), Direct = round(Direct, 2),
+      Enabled = round(Enabled, 2), `Work-life` = round(`Work-life`, 2),
+      Check = flag)] |>
+  kable_save(caption = "Services: working hours and emission intensities (kg CO2e/hour) by country, 2022, sorted by the share of service hours.")
+```
+
+### Number of clusters
+
+```{r cluster-nbclust, results = 'hide', fig.show = 'hide', message = FALSE, warning = FALSE}
+# NbClust: majority vote over its indices (Ward linkage); output and plots suppressed
+nb <- tryCatch(
+  NbClust::NbClust(data = Z, distance = "euclidean", min.nc = 2, max.nc = k_max,
+                   method = "ward.D2", index = "all"),
+  error = function(e) NULL)
+nb_votes <- if (is.null(nb)) integer(0) else {
+  bc <- nb$Best.nc["Number_clusters", ]
+  table(factor(bc[bc >= 2 & bc <= k_max], levels = 2:k_max))
+}
+```
+
+```{r cluster-k}
+# 1) average silhouette width (PAM)
+hc_all <- hclust(D, method = "ward.D2")
+sil_k <- data.table(k = 2:k_max,
+                    asw      = sapply(2:k_max, function(k) cluster::pam(Z, k)$silinfo$avg.width),
+                    asw_ward = sapply(2:k_max, function(k)
+                      mean(cluster::silhouette(cutree(hc_all, k), D)[, "sil_width"])))
+k_sil <- sil_k[which.max(asw), k]
+
+# 2) gap statistic (PAM, 500 reference data sets, Tibshirani's 1-SE rule)
+gap <- cluster::clusGap(Z, FUN = function(x, k) list(cluster = cluster::pam(x, k, cluster.only = TRUE)),
+                        K.max = k_max, B = 500, verbose = FALSE)
+gap_k <- data.table(k = 1:k_max, gap = gap$Tab[, "gap"], se = gap$Tab[, "SE.sim"])
+k_gap <- cluster::maxSE(gap_k$gap, gap_k$se, method = "Tibs2001SEmax")
+
+# 3) elbow: total within-cluster sum of squares (PAM clusters)
+wss <- function(cl) sum(sapply(unique(cl), function(j) sum(scale(Z[cl == j, , drop = FALSE], scale = FALSE)^2)))
+wss_k <- data.table(k = 1:k_max,
+                    wss = sapply(1:k_max, function(k) if (k == 1) wss(rep(1, nrow(Z))) else
+                      wss(cluster::pam(Z, k, cluster.only = TRUE))))
+
+# 4) NbClust majority vote
+k_nb <- if (length(nb_votes) && sum(nb_votes) > 0) as.integer(names(which.max(nb_votes))) else NA
+
+# chosen number of clusters: most frequent proposal of silhouette, gap and NbClust
+# (gap = 1 means "no clear structure" and is not counted); ties -> silhouette
+cand <- c(silhouette = k_sil, gap = k_gap, nbclust = k_nb)
+cand_ok <- cand[!is.na(cand) & cand >= 2]
+tab_c <- table(cand_ok)
+k_auto <- if (max(tab_c) > 1) as.integer(names(tab_c)[which.max(tab_c)]) else k_sil
+
+data.table(Criterion = c("Average silhouette width, PAM (max.)", "Gap statistic (1-SE rule)",
+                         "NbClust (majority of indices)",
+                         "Solution B: selected automatically (most frequent of the three)",
+                         "Solution A: fixed (Ward dendrogram)"),
+           k = c(k_sil, k_gap, k_nb, k_auto, k_fixed)) |>
+  kable_save(caption = "Proposed number of clusters by criterion.")
+
+# diagnostics figure
+th_k <- theme_report() + theme(axis.title.x = element_text(), axis.text.x = element_text(angle = 0, hjust = 0.5),
+                               panel.grid.major.y = element_line(colour = "grey92", linewidth = 0.3))
+sil_long <- melt(sil_k, id.vars = "k", variable.name = "method", value.name = "asw")
+sil_long[, method := factor(method, levels = c("asw", "asw_ward"), labels = c("PAM", "Ward"))]
+p1 <- ggplot(sil_long, aes(k, asw, linetype = method)) + geom_line(colour = "grey40") + geom_point(size = 2) +
+  geom_vline(xintercept = c(k_auto, k_fixed), linetype = c("dashed", "dotted"), colour = "grey60") +
+  scale_x_continuous(breaks = 1:k_max) + labs(x = "Number of clusters", y = NULL, linetype = NULL) +
+  ggtitle("a) Average silhouette width") + th_k + theme(legend.position = "bottom")
+p2 <- ggplot(gap_k, aes(k, gap)) + geom_errorbar(aes(ymin = gap - se, ymax = gap + se), width = 0.15, colour = "grey50") +
+  geom_line(colour = "grey40") + geom_point(size = 2) +
+  geom_vline(xintercept = c(k_auto, k_fixed), linetype = c("dashed", "dotted"), colour = "grey60") +
+  scale_x_continuous(breaks = 1:k_max) + labs(x = "Number of clusters", y = NULL) +
+  ggtitle("b) Gap statistic") + th_k
+p3 <- ggplot(wss_k, aes(k, wss)) + geom_line(colour = "grey40") + geom_point(size = 2) +
+  geom_vline(xintercept = c(k_auto, k_fixed), linetype = c("dashed", "dotted"), colour = "grey60") +
+  scale_x_continuous(breaks = 1:k_max) + labs(x = "Number of clusters", y = NULL) +
+  ggtitle("c) Within-cluster sum of squares (elbow)") + th_k
+p4 <- ggplot(data.table(k = as.integer(names(nb_votes)), votes = as.integer(nb_votes)), aes(k, votes)) +
+  geom_col(width = 0.6, fill = "grey60") +
+  geom_vline(xintercept = c(k_auto, k_fixed), linetype = c("dashed", "dotted"), colour = "grey60") +
+  scale_x_continuous(breaks = 1:k_max) + labs(x = "Number of clusters", y = NULL) +
+  ggtitle("d) NbClust: number of indices proposing k") + th_k
+save_plot((p1 | p2) / (p3 | p4) + plot_annotation(caption = "Dashed line: selected automatically (solution B); dotted line: fixed (solution A)."),
+          "cluster_number_diagnostics", width = 10, height = 8)
+```
+
+
+### Solution A: 5 clusters (chosen from the Ward dendrogram)
+
+```{r cluster-setup-k5}
+k_final <- k_fixed
+sol_tag <- "k5"   # suffix of the figure files
+```
+
+#### Clusters and archetypes
+
+```{r cluster-pam-k5}
+# main clustering: Ward (cut of the dendrogram) or k-medoids
+hc <- hclust(D, method = "ward.D2")
+cl_main <- if (cluster_method == "ward") cutree(hc, k = k_final) else cluster::pam(Z, k_final)$clustering
+names(cl_main) <- rownames(Z)
+sil_obj <- cluster::silhouette(cl_main, D)
+
+# relabel clusters from low to high median total services intensity
+cl_dt <- data.table(country = rownames(Z), cl_raw = as.integer(cl_main))
+cl_dt <- merge(cl_dt, X, by = "country")
+cl_dt[, total := Embodied + Direct + Enabled + `Work-life`]
+ord <- cl_dt[, .(m = median(total)), by = cl_raw][order(m), cl_raw]
+cl_dt[, cluster := factor(paste("Cluster", match(cl_raw, ord)), levels = paste("Cluster", seq_len(k_final)))]
+
+# silhouette widths and distance to the cluster medoid (member with the smallest
+# sum of distances to the other members of its cluster)
+sil_w <- setNames(sil_obj[, "sil_width"], rownames(Z))
+cl_dt[, sil_width := sil_w[country]]
+Dm <- as.matrix(D)
+medoid_codes <- sapply(seq_len(k_final), function(j) {
+  m <- rownames(Z)[cl_main == j]
+  m[which.min(rowSums(Dm[m, m, drop = FALSE]))]
+})
+cl_dt[, medoid := medoid_codes[cl_raw]]
+cl_dt[, dist_medoid := Dm[cbind(country, medoid)]]
+
+# archetypes: (1) medoid, or the non-RoW member closest to it; (2) the non-RoW member
+# with the highest silhouette width
+cl_dt[, archetype := ""]
+for (cc in levels(cl_dt$cluster)) {
+  cand <- cl_dt[cluster == cc & !country %in% row_codes]
+  if (!nrow(cand)) next
+  a1 <- cand[order(dist_medoid)][1, country]
+  rest <- cand[country != a1][order(-sil_width)]
+  cl_dt[country == a1, archetype := if (a1 %in% medoid_codes) "1 (medoid)" else "1 (closest to medoid)"]
+  if (nrow(rest)) cl_dt[country == rest[1, country], archetype := "2 (highest silhouette)"]
+}
+cluster_cols <- setNames(
+  if (k_final <= 7) as.vector(khroma::colour("bright")(k_final)) else grDevices::hcl.colors(k_final, "Dark 3"),
+  levels(cl_dt$cluster))
+
+# cluster weights in the world: service hours and emissions
+cl_size <- merge(cl_dt[, .(country, cluster)], cl_in, by = "country")[
+  , .(hours = sum(wh[approach == "Direct"]), emissions = sum(emissions)), by = cluster]
+cl_size[, `:=`(`Service hours (bn)` = round(hours / 1e9),
+               `Share of global service hours` = scales::percent(hours / sum(hours), accuracy = 1),
+               `Emissions, sum of approaches (Gt CO2e)` = round(emissions / 1000, 1))]
+cl_size[, c("hours", "emissions") := NULL]
+```
+
+```{r cluster-table-k5}
+tab_cl <- cl_dt[order(cluster, -sil_width),
+  .(Members    = paste(country_label, collapse = ", "),
+    Archetypes = paste(country_label[archetype != ""][order(archetype[archetype != ""])], collapse = "; "),
+    n          = .N,
+    Embodied   = round(median(Embodied), 2), Direct = round(median(Direct), 2),
+    Enabled    = round(median(Enabled), 2),  `Work-life` = round(median(`Work-life`), 2),
+    `Mean silhouette` = round(mean(sil_width), 2)),
+  by = cluster]
+tab_cl <- merge(tab_cl, cl_size, by = "cluster")
+setnames(tab_cl, "cluster", "Cluster")
+kable_save(tab_cl, caption = paste0("Clusters (", if (cluster_method == "ward") "Ward" else "k-medoids",
+             ", k = ", k_final, "): members, proposed archetypes ",
+             "and median services intensities (kg CO2e/hour), 2022. Rest-of-World aggregates are not chosen as archetypes."))
+
+cl_dt[archetype != "", .(Cluster = cluster, Archetype = archetype, Country = country_label, Region = region,
+                         Embodied = round(Embodied, 2), Direct = round(Direct, 2),
+                         Enabled = round(Enabled, 2), `Work-life` = round(`Work-life`, 2),
+                         `Silhouette width` = round(sil_width, 2))][order(Cluster, Archetype)] |>
+  kable_save(caption = "Proposed archetypical countries per cluster.")
+```
+
+```{r cluster-figures-k5}
+# PCA of the standardised log intensities, coloured by cluster, archetypes labelled
+pc <- prcomp(Z)
+ve <- round(100 * pc$sdev^2 / sum(pc$sdev^2))
+sc_pc <- data.table(country = rownames(Z), pc$x[, 1:2])
+sc_pc <- merge(sc_pc, cl_dt[, .(country, country_label, cluster, archetype)], by = "country")
+load_pc <- data.table(var = rownames(pc$rotation), pc$rotation[, 1:2])
+arrow_scale <- 0.8 * max(abs(sc_pc[, .(PC1, PC2)])) / max(abs(load_pc[, .(PC1, PC2)]))
+p_pca <- ggplot(sc_pc, aes(PC1, PC2, colour = cluster)) +
+  geom_hline(yintercept = 0, colour = "grey90") + geom_vline(xintercept = 0, colour = "grey90") +
+  geom_segment(data = load_pc, aes(x = 0, y = 0, xend = PC1 * arrow_scale, yend = PC2 * arrow_scale),
+               inherit.aes = FALSE, colour = "grey55", arrow = arrow(length = unit(0.15, "cm"))) +
+  geom_text(data = load_pc, aes(x = PC1 * arrow_scale * 1.1, y = PC2 * arrow_scale * 1.1, label = var),
+            inherit.aes = FALSE, colour = "grey35", size = 3) +
+  geom_point(aes(size = archetype != ""), alpha = 0.9) +
+  geom_text(aes(label = country_label, fontface = ifelse(archetype != "", "bold", "plain")),
+            size = 2.5, vjust = -0.9, show.legend = FALSE) +
+  scale_colour_manual(values = cluster_cols) +
+  scale_size_manual(values = c(`FALSE` = 1.8, `TRUE` = 3.5), guide = "none") +
+  labs(x = paste0("PC1 (", ve[1], "%)"), y = paste0("PC2 (", ve[2], "%)"), colour = NULL) +
+  theme_report() +
+  theme(aspect.ratio = 1, axis.title.x = element_text(), axis.text.x = element_text(angle = 0, hjust = 0.5),
+        axis.line.y = element_line(colour = "grey50", linewidth = 0.3))
+save_plot(p_pca, paste0("cluster_pca_", sol_tag), width = 10, height = 10)
+
+# cluster profiles: intensities per approach (log scale), archetypes highlighted
+prof <- melt(cl_dt[, c("country", "country_label", "cluster", "archetype", varlab_lvls), with = FALSE],
+             id.vars = c("country", "country_label", "cluster", "archetype"),
+             variable.name = "approach", value.name = "intensity")
+p_prof <- ggplot(prof, aes(cluster, intensity, colour = cluster)) +
+  geom_boxplot(outlier.shape = NA, width = 0.6) +
+  geom_jitter(data = prof[archetype == ""], width = 0.12, height = 0, size = 1.2, alpha = 0.6) +
+  geom_point(data = prof[archetype != ""], size = 3, shape = 18, colour = "black") +
+  geom_text(data = prof[archetype != ""], aes(label = country_label), colour = "black",
+            size = 2.4, hjust = -0.15, show.legend = FALSE) +
+  facet_wrap(~ approach, nrow = 1, scales = "free_y") +
+  scale_y_log10(labels = scales::label_number(drop0trailing = TRUE)) +
+  scale_colour_manual(values = cluster_cols, guide = "none") +
+  labs(y = "kg CO₂e/hour (log scale)") +
+  theme_report() +
+  theme(axis.line.y = element_line(colour = "grey50", linewidth = 0.3),
+        panel.grid.major.y = element_line(colour = "grey92", linewidth = 0.3))
+save_plot(p_prof, paste0("cluster_profiles_", sol_tag), width = 13, height = 5.5)
+
+# silhouette plot
+p_sil <- factoextra::fviz_silhouette(sil_obj, print.summary = FALSE, label = TRUE) +
+  labs(title = NULL) + theme_report() + theme(axis.text.x = element_text(angle = 90, size = 6))
+save_plot(p_sil, paste0("cluster_silhouette_", sol_tag), width = 12, height = 5)
+```
+
+##### UMAP
+
+Two-dimensional UMAP embedding of the standardised log intensities (same input
+as the clustering), coloured by cluster; archetypes in bold. UMAP preserves
+local neighbourhoods (which countries are similar), not global distances: the
+size of clusters and the distances between them in the plot should not be
+interpreted. With 49 units the layout depends somewhat on `n_neighbors`.
+
+```{r cluster-umap-k5}
+umap_neighbors <- 10    # size of the local neighbourhood (smaller = more local structure)
+set.seed(42)
+um <- uwot::umap(Z, n_neighbors = umap_neighbors, min_dist = 0.3, metric = "euclidean",
+                 n_threads = 1, n_sgd_threads = 1)       # single thread -> reproducible layout
+um_dt <- data.table(country = rownames(Z), UMAP1 = um[, 1], UMAP2 = um[, 2])
+um_dt <- merge(um_dt, cl_dt[, .(country, country_label, cluster, archetype)], by = "country")
+
+p_umap <- ggplot(um_dt, aes(UMAP1, UMAP2, colour = cluster)) +
+  geom_point(aes(size = archetype != ""), alpha = 0.9) +
+  geom_text(aes(label = country_label, fontface = ifelse(archetype != "", "bold", "plain")),
+            size = 2.5, vjust = -0.9, show.legend = FALSE) +
+  scale_colour_manual(values = cluster_cols) +
+  scale_size_manual(values = c(`FALSE` = 1.8, `TRUE` = 3.5), guide = "none") +
+  labs(x = "UMAP 1", y = "UMAP 2", colour = NULL) +
+  theme_report() +
+  theme(aspect.ratio = 1, axis.title.x = element_text(), axis.text.x = element_text(angle = 0, hjust = 0.5),
+        axis.line.y = element_line(colour = "grey50", linewidth = 0.3))
+save_plot(p_umap, paste0("cluster_umap_", sol_tag), width = 10, height = 10)
+```
+
+#### Robustness
+
+##### Alternative method and bootstrap stability
+
+```{r cluster-robustness-k5}
+ward_cl <- cutree(hc, k = k_final)
+pam_cl  <- cluster::pam(Z, k_final)$clustering
+alt_cl  <- if (cluster_method == "ward") pam_cl else ward_cl
+alt_name  <- if (cluster_method == "ward") "PAM" else "Ward"
+main_name <- if (cluster_method == "ward") "Ward" else "PAM"
+ari_alt <- fpc::cluster.stats(D, cl_main, alt_cl)$corrected.rand
+
+# dendrogram; branch colours follow the Ward clusters (= main clusters if cluster_method == "ward")
+hc_lab <- hc; hc_lab$labels <- X$country_label[match(hc$labels, X$country)]   # full names in the dendrogram
+ward_ids_in_dend_order <- unique(ward_cl[hc$order])
+dend_cols <- if (cluster_method == "ward")
+  unname(cluster_cols[paste("Cluster", match(ward_ids_in_dend_order, ord))]) else unname(cluster_cols)
+p_dend <- factoextra::fviz_dend(hc_lab, k = k_final, horiz = TRUE, cex = 0.6, rect = TRUE,
+                                rect_border = "grey70", rect_fill = FALSE,
+                                k_colors = dend_cols, labels_track_height = 2,
+                                main = "Ward's hierarchical clustering (colours = Ward clusters)",
+                                ylab = "Height (Ward.D2)")
+save_plot(p_dend, paste0("cluster_dendrogram_ward_", sol_tag), width = 9, height = 11)
+
+# cross-tabulation main vs alternative method
+xt <- table(cl_dt$cluster[match(rownames(Z), cl_dt$country)], alt_cl)
+kable_save(as.data.frame.matrix(xt),
+             caption = paste0(main_name, " clusters (rows) vs. ", alt_name, " clusters (columns); ",
+                              "adjusted Rand index = ", round(ari_alt, 2), " (1 = identical, 0 = chance)."))
+
+# bootstrap stability of the main clusters (Jaccard; > 0.75 stable, 0.6-0.75 patterns, < 0.5 dissolved)
+cb <- if (cluster_method == "ward") {
+  fpc::clusterboot(Z, B = 200, bootmethod = "boot", clustermethod = fpc::hclustCBI,
+                   method = "ward.D2", k = k_final, count = FALSE, seed = 42)
+} else {
+  fpc::clusterboot(Z, B = 200, bootmethod = "boot", clustermethod = fpc::pamkCBI,
+                   krange = k_final, count = FALSE, seed = 42)
+}
+stab <- data.table(cl_raw = seq_len(k_final), jaccard = cb$bootmean)
+stab[, cluster := paste("Cluster", match(cl_raw, ord))]
+kable_save(stab[order(cluster), .(Cluster = cluster, `Mean Jaccard (bootstrap)` = round(jaccard, 2))],
+             caption = paste0("Bootstrap stability of the ", main_name, " clusters (200 resamples)."))
+```
+
+##### Equal weight per region
+
+30 of the 49 units are in EU+, so with equal country weights European
+differences shape the clusters strongly. Here each of the 8 regions gets the
+same total weight (countries within a region share it equally), using weighted
+k-medoids (`WeightedCluster`).
+
+```{r cluster-region-weights-k5}
+w <- as.numeric(1 / table(X$region)[as.character(X$region)])
+w <- w / sum(w) * length(w)
+asw_w <- sapply(2:k_max, function(k) {
+  wc <- WeightedCluster::wcKMedoids(D, k = k, weights = w)
+  WeightedCluster::wcClusterQuality(D, wc$clustering, weights = w)$stats[["ASW"]]
+})
+k_w <- (2:k_max)[which.max(asw_w)]
+wc_final <- WeightedCluster::wcKMedoids(D, k = k_final, weights = w)
+wc_cl <- as.integer(factor(wc_final$clustering))
+ari_w <- fpc::cluster.stats(D, cl_main, wc_cl)$corrected.rand
+
+data.table(k = 2:k_max,
+           `ASW, equal country weights` = round(sil_k$asw, 2),
+           `ASW, equal region weights`  = round(asw_w, 2)) |>
+  kable_save(caption = paste0("Average silhouette width by number of clusters. Best k: ", k_sil,
+                                " (equal country weights) vs. ", k_w, " (equal region weights)."))
+
+xt_w <- table(`Equal country weights` = cl_dt$cluster[match(rownames(Z), cl_dt$country)],
+              `Equal region weights`  = wc_cl)
+kable_save(as.data.frame.matrix(xt_w),
+             caption = paste0("Cluster membership at k = ", k_final, ": equal country weights (rows) vs. ",
+                              "equal region weights (columns, weighted k-medoids); adjusted Rand index = ",
+                              round(ari_w, 2), ". With cluster_method = \"ward\" part of the difference reflects the method."))
+```
+
+### Solution B: number of clusters selected automatically (k = `r k_auto`)
+
+```{r cluster-setup-auto}
+k_final <- k_auto
+sol_tag <- "auto"   # suffix of the figure files
+```
+
+#### Clusters and archetypes
+
+```{r cluster-pam-auto}
+# main clustering: Ward (cut of the dendrogram) or k-medoids
+hc <- hclust(D, method = "ward.D2")
+cl_main <- if (cluster_method == "ward") cutree(hc, k = k_final) else cluster::pam(Z, k_final)$clustering
+names(cl_main) <- rownames(Z)
+sil_obj <- cluster::silhouette(cl_main, D)
+
+# relabel clusters from low to high median total services intensity
+cl_dt <- data.table(country = rownames(Z), cl_raw = as.integer(cl_main))
+cl_dt <- merge(cl_dt, X, by = "country")
+cl_dt[, total := Embodied + Direct + Enabled + `Work-life`]
+ord <- cl_dt[, .(m = median(total)), by = cl_raw][order(m), cl_raw]
+cl_dt[, cluster := factor(paste("Cluster", match(cl_raw, ord)), levels = paste("Cluster", seq_len(k_final)))]
+
+# silhouette widths and distance to the cluster medoid (member with the smallest
+# sum of distances to the other members of its cluster)
+sil_w <- setNames(sil_obj[, "sil_width"], rownames(Z))
+cl_dt[, sil_width := sil_w[country]]
+Dm <- as.matrix(D)
+medoid_codes <- sapply(seq_len(k_final), function(j) {
+  m <- rownames(Z)[cl_main == j]
+  m[which.min(rowSums(Dm[m, m, drop = FALSE]))]
+})
+cl_dt[, medoid := medoid_codes[cl_raw]]
+cl_dt[, dist_medoid := Dm[cbind(country, medoid)]]
+
+# archetypes: (1) medoid, or the non-RoW member closest to it; (2) the non-RoW member
+# with the highest silhouette width
+cl_dt[, archetype := ""]
+for (cc in levels(cl_dt$cluster)) {
+  cand <- cl_dt[cluster == cc & !country %in% row_codes]
+  if (!nrow(cand)) next
+  a1 <- cand[order(dist_medoid)][1, country]
+  rest <- cand[country != a1][order(-sil_width)]
+  cl_dt[country == a1, archetype := if (a1 %in% medoid_codes) "1 (medoid)" else "1 (closest to medoid)"]
+  if (nrow(rest)) cl_dt[country == rest[1, country], archetype := "2 (highest silhouette)"]
+}
+cluster_cols <- setNames(
+  if (k_final <= 7) as.vector(khroma::colour("bright")(k_final)) else grDevices::hcl.colors(k_final, "Dark 3"),
+  levels(cl_dt$cluster))
+
+# cluster weights in the world: service hours and emissions
+cl_size <- merge(cl_dt[, .(country, cluster)], cl_in, by = "country")[
+  , .(hours = sum(wh[approach == "Direct"]), emissions = sum(emissions)), by = cluster]
+cl_size[, `:=`(`Service hours (bn)` = round(hours / 1e9),
+               `Share of global service hours` = scales::percent(hours / sum(hours), accuracy = 1),
+               `Emissions, sum of approaches (Gt CO2e)` = round(emissions / 1000, 1))]
+cl_size[, c("hours", "emissions") := NULL]
+```
+
+```{r cluster-table-auto}
+tab_cl <- cl_dt[order(cluster, -sil_width),
+  .(Members    = paste(country_label, collapse = ", "),
+    Archetypes = paste(country_label[archetype != ""][order(archetype[archetype != ""])], collapse = "; "),
+    n          = .N,
+    Embodied   = round(median(Embodied), 2), Direct = round(median(Direct), 2),
+    Enabled    = round(median(Enabled), 2),  `Work-life` = round(median(`Work-life`), 2),
+    `Mean silhouette` = round(mean(sil_width), 2)),
+  by = cluster]
+tab_cl <- merge(tab_cl, cl_size, by = "cluster")
+setnames(tab_cl, "cluster", "Cluster")
+kable_save(tab_cl, caption = paste0("Clusters (", if (cluster_method == "ward") "Ward" else "k-medoids",
+             ", k = ", k_final, "): members, proposed archetypes ",
+             "and median services intensities (kg CO2e/hour), 2022. Rest-of-World aggregates are not chosen as archetypes."))
+
+cl_dt[archetype != "", .(Cluster = cluster, Archetype = archetype, Country = country_label, Region = region,
+                         Embodied = round(Embodied, 2), Direct = round(Direct, 2),
+                         Enabled = round(Enabled, 2), `Work-life` = round(`Work-life`, 2),
+                         `Silhouette width` = round(sil_width, 2))][order(Cluster, Archetype)] |>
+  kable_save(caption = "Proposed archetypical countries per cluster.")
+```
+
+```{r cluster-figures-auto}
+# PCA of the standardised log intensities, coloured by cluster, archetypes labelled
+pc <- prcomp(Z)
+ve <- round(100 * pc$sdev^2 / sum(pc$sdev^2))
+sc_pc <- data.table(country = rownames(Z), pc$x[, 1:2])
+sc_pc <- merge(sc_pc, cl_dt[, .(country, country_label, cluster, archetype)], by = "country")
+load_pc <- data.table(var = rownames(pc$rotation), pc$rotation[, 1:2])
+arrow_scale <- 0.8 * max(abs(sc_pc[, .(PC1, PC2)])) / max(abs(load_pc[, .(PC1, PC2)]))
+p_pca <- ggplot(sc_pc, aes(PC1, PC2, colour = cluster)) +
+  geom_hline(yintercept = 0, colour = "grey90") + geom_vline(xintercept = 0, colour = "grey90") +
+  geom_segment(data = load_pc, aes(x = 0, y = 0, xend = PC1 * arrow_scale, yend = PC2 * arrow_scale),
+               inherit.aes = FALSE, colour = "grey55", arrow = arrow(length = unit(0.15, "cm"))) +
+  geom_text(data = load_pc, aes(x = PC1 * arrow_scale * 1.1, y = PC2 * arrow_scale * 1.1, label = var),
+            inherit.aes = FALSE, colour = "grey35", size = 3) +
+  geom_point(aes(size = archetype != ""), alpha = 0.9) +
+  geom_text(aes(label = country_label, fontface = ifelse(archetype != "", "bold", "plain")),
+            size = 2.5, vjust = -0.9, show.legend = FALSE) +
+  scale_colour_manual(values = cluster_cols) +
+  scale_size_manual(values = c(`FALSE` = 1.8, `TRUE` = 3.5), guide = "none") +
+  labs(x = paste0("PC1 (", ve[1], "%)"), y = paste0("PC2 (", ve[2], "%)"), colour = NULL) +
+  theme_report() +
+  theme(aspect.ratio = 1, axis.title.x = element_text(), axis.text.x = element_text(angle = 0, hjust = 0.5),
+        axis.line.y = element_line(colour = "grey50", linewidth = 0.3))
+save_plot(p_pca, paste0("cluster_pca_", sol_tag), width = 10, height = 10)
+
+# cluster profiles: intensities per approach (log scale), archetypes highlighted
+prof <- melt(cl_dt[, c("country", "country_label", "cluster", "archetype", varlab_lvls), with = FALSE],
+             id.vars = c("country", "country_label", "cluster", "archetype"),
+             variable.name = "approach", value.name = "intensity")
+p_prof <- ggplot(prof, aes(cluster, intensity, colour = cluster)) +
+  geom_boxplot(outlier.shape = NA, width = 0.6) +
+  geom_jitter(data = prof[archetype == ""], width = 0.12, height = 0, size = 1.2, alpha = 0.6) +
+  geom_point(data = prof[archetype != ""], size = 3, shape = 18, colour = "black") +
+  geom_text(data = prof[archetype != ""], aes(label = country_label), colour = "black",
+            size = 2.4, hjust = -0.15, show.legend = FALSE) +
+  facet_wrap(~ approach, nrow = 1, scales = "free_y") +
+  scale_y_log10(labels = scales::label_number(drop0trailing = TRUE)) +
+  scale_colour_manual(values = cluster_cols, guide = "none") +
+  labs(y = "kg CO₂e/hour (log scale)") +
+  theme_report() +
+  theme(axis.line.y = element_line(colour = "grey50", linewidth = 0.3),
+        panel.grid.major.y = element_line(colour = "grey92", linewidth = 0.3))
+save_plot(p_prof, paste0("cluster_profiles_", sol_tag), width = 13, height = 5.5)
+
+# silhouette plot
+p_sil <- factoextra::fviz_silhouette(sil_obj, print.summary = FALSE, label = TRUE) +
+  labs(title = NULL) + theme_report() + theme(axis.text.x = element_text(angle = 90, size = 6))
+save_plot(p_sil, paste0("cluster_silhouette_", sol_tag), width = 12, height = 5)
+```
+
+##### UMAP
+
+Two-dimensional UMAP embedding of the standardised log intensities (same input
+as the clustering), coloured by cluster; archetypes in bold. UMAP preserves
+local neighbourhoods (which countries are similar), not global distances: the
+size of clusters and the distances between them in the plot should not be
+interpreted. With 49 units the layout depends somewhat on `n_neighbors`.
+
+```{r cluster-umap-auto}
+umap_neighbors <- 10    # size of the local neighbourhood (smaller = more local structure)
+set.seed(42)
+um <- uwot::umap(Z, n_neighbors = umap_neighbors, min_dist = 0.3, metric = "euclidean",
+                 n_threads = 1, n_sgd_threads = 1)       # single thread -> reproducible layout
+um_dt <- data.table(country = rownames(Z), UMAP1 = um[, 1], UMAP2 = um[, 2])
+um_dt <- merge(um_dt, cl_dt[, .(country, country_label, cluster, archetype)], by = "country")
+
+p_umap <- ggplot(um_dt, aes(UMAP1, UMAP2, colour = cluster)) +
+  geom_point(aes(size = archetype != ""), alpha = 0.9) +
+  geom_text(aes(label = country_label, fontface = ifelse(archetype != "", "bold", "plain")),
+            size = 2.5, vjust = -0.9, show.legend = FALSE) +
+  scale_colour_manual(values = cluster_cols) +
+  scale_size_manual(values = c(`FALSE` = 1.8, `TRUE` = 3.5), guide = "none") +
+  labs(x = "UMAP 1", y = "UMAP 2", colour = NULL) +
+  theme_report() +
+  theme(aspect.ratio = 1, axis.title.x = element_text(), axis.text.x = element_text(angle = 0, hjust = 0.5),
+        axis.line.y = element_line(colour = "grey50", linewidth = 0.3))
+save_plot(p_umap, paste0("cluster_umap_", sol_tag), width = 10, height = 10)
+```
+
+#### Robustness
+
+##### Alternative method and bootstrap stability
+
+```{r cluster-robustness-auto}
+ward_cl <- cutree(hc, k = k_final)
+pam_cl  <- cluster::pam(Z, k_final)$clustering
+alt_cl  <- if (cluster_method == "ward") pam_cl else ward_cl
+alt_name  <- if (cluster_method == "ward") "PAM" else "Ward"
+main_name <- if (cluster_method == "ward") "Ward" else "PAM"
+ari_alt <- fpc::cluster.stats(D, cl_main, alt_cl)$corrected.rand
+
+# dendrogram; branch colours follow the Ward clusters (= main clusters if cluster_method == "ward")
+hc_lab <- hc; hc_lab$labels <- X$country_label[match(hc$labels, X$country)]   # full names in the dendrogram
+ward_ids_in_dend_order <- unique(ward_cl[hc$order])
+dend_cols <- if (cluster_method == "ward")
+  unname(cluster_cols[paste("Cluster", match(ward_ids_in_dend_order, ord))]) else unname(cluster_cols)
+p_dend <- factoextra::fviz_dend(hc_lab, k = k_final, horiz = TRUE, cex = 0.6, rect = TRUE,
+                                rect_border = "grey70", rect_fill = FALSE,
+                                k_colors = dend_cols, labels_track_height = 2,
+                                main = "Ward's hierarchical clustering (colours = Ward clusters)",
+                                ylab = "Height (Ward.D2)")
+save_plot(p_dend, paste0("cluster_dendrogram_ward_", sol_tag), width = 9, height = 11)
+
+# cross-tabulation main vs alternative method
+xt <- table(cl_dt$cluster[match(rownames(Z), cl_dt$country)], alt_cl)
+kable_save(as.data.frame.matrix(xt),
+             caption = paste0(main_name, " clusters (rows) vs. ", alt_name, " clusters (columns); ",
+                              "adjusted Rand index = ", round(ari_alt, 2), " (1 = identical, 0 = chance)."))
+
+# bootstrap stability of the main clusters (Jaccard; > 0.75 stable, 0.6-0.75 patterns, < 0.5 dissolved)
+cb <- if (cluster_method == "ward") {
+  fpc::clusterboot(Z, B = 200, bootmethod = "boot", clustermethod = fpc::hclustCBI,
+                   method = "ward.D2", k = k_final, count = FALSE, seed = 42)
+} else {
+  fpc::clusterboot(Z, B = 200, bootmethod = "boot", clustermethod = fpc::pamkCBI,
+                   krange = k_final, count = FALSE, seed = 42)
+}
+stab <- data.table(cl_raw = seq_len(k_final), jaccard = cb$bootmean)
+stab[, cluster := paste("Cluster", match(cl_raw, ord))]
+kable_save(stab[order(cluster), .(Cluster = cluster, `Mean Jaccard (bootstrap)` = round(jaccard, 2))],
+             caption = paste0("Bootstrap stability of the ", main_name, " clusters (200 resamples)."))
+```
+
+##### Equal weight per region
+
+30 of the 49 units are in EU+, so with equal country weights European
+differences shape the clusters strongly. Here each of the 8 regions gets the
+same total weight (countries within a region share it equally), using weighted
+k-medoids (`WeightedCluster`).
+
+```{r cluster-region-weights-auto}
+w <- as.numeric(1 / table(X$region)[as.character(X$region)])
+w <- w / sum(w) * length(w)
+asw_w <- sapply(2:k_max, function(k) {
+  wc <- WeightedCluster::wcKMedoids(D, k = k, weights = w)
+  WeightedCluster::wcClusterQuality(D, wc$clustering, weights = w)$stats[["ASW"]]
+})
+k_w <- (2:k_max)[which.max(asw_w)]
+wc_final <- WeightedCluster::wcKMedoids(D, k = k_final, weights = w)
+wc_cl <- as.integer(factor(wc_final$clustering))
+ari_w <- fpc::cluster.stats(D, cl_main, wc_cl)$corrected.rand
+
+data.table(k = 2:k_max,
+           `ASW, equal country weights` = round(sil_k$asw, 2),
+           `ASW, equal region weights`  = round(asw_w, 2)) |>
+  kable_save(caption = paste0("Average silhouette width by number of clusters. Best k: ", k_sil,
+                                " (equal country weights) vs. ", k_w, " (equal region weights)."))
+
+xt_w <- table(`Equal country weights` = cl_dt$cluster[match(rownames(Z), cl_dt$country)],
+              `Equal region weights`  = wc_cl)
+kable_save(as.data.frame.matrix(xt_w),
+             caption = paste0("Cluster membership at k = ", k_final, ": equal country weights (rows) vs. ",
+                              "equal region weights (columns, weighted k-medoids); adjusted Rand index = ",
+                              round(ari_w, 2), ". With cluster_method = \"ward\" part of the difference reflects the method."))
+```
+
+### Solution C: 3 clusters
+
+```{r cluster-setup-k3}
+k_final <- 3
+sol_tag <- "k3"   # suffix of the figure files
+```
+
+#### Clusters and archetypes
+
+```{r cluster-pam-k3}
+# main clustering: Ward (cut of the dendrogram) or k-medoids
+hc <- hclust(D, method = "ward.D2")
+cl_main <- if (cluster_method == "ward") cutree(hc, k = k_final) else cluster::pam(Z, k_final)$clustering
+names(cl_main) <- rownames(Z)
+sil_obj <- cluster::silhouette(cl_main, D)
+
+# relabel clusters from low to high median total services intensity
+cl_dt <- data.table(country = rownames(Z), cl_raw = as.integer(cl_main))
+cl_dt <- merge(cl_dt, X, by = "country")
+cl_dt[, total := Embodied + Direct + Enabled + `Work-life`]
+ord <- cl_dt[, .(m = median(total)), by = cl_raw][order(m), cl_raw]
+cl_dt[, cluster := factor(paste("Cluster", match(cl_raw, ord)), levels = paste("Cluster", seq_len(k_final)))]
+
+# silhouette widths and distance to the cluster medoid (member with the smallest
+# sum of distances to the other members of its cluster)
+sil_w <- setNames(sil_obj[, "sil_width"], rownames(Z))
+cl_dt[, sil_width := sil_w[country]]
+Dm <- as.matrix(D)
+medoid_codes <- sapply(seq_len(k_final), function(j) {
+  m <- rownames(Z)[cl_main == j]
+  m[which.min(rowSums(Dm[m, m, drop = FALSE]))]
+})
+cl_dt[, medoid := medoid_codes[cl_raw]]
+cl_dt[, dist_medoid := Dm[cbind(country, medoid)]]
+
+# archetypes: (1) medoid, or the non-RoW member closest to it; (2) the non-RoW member
+# with the highest silhouette width
+cl_dt[, archetype := ""]
+for (cc in levels(cl_dt$cluster)) {
+  cand <- cl_dt[cluster == cc & !country %in% row_codes]
+  if (!nrow(cand)) next
+  a1 <- cand[order(dist_medoid)][1, country]
+  rest <- cand[country != a1][order(-sil_width)]
+  cl_dt[country == a1, archetype := if (a1 %in% medoid_codes) "1 (medoid)" else "1 (closest to medoid)"]
+  if (nrow(rest)) cl_dt[country == rest[1, country], archetype := "2 (highest silhouette)"]
+}
+cluster_cols <- setNames(
+  if (k_final <= 7) as.vector(khroma::colour("bright")(k_final)) else grDevices::hcl.colors(k_final, "Dark 3"),
+  levels(cl_dt$cluster))
+
+# cluster weights in the world: service hours and emissions
+cl_size <- merge(cl_dt[, .(country, cluster)], cl_in, by = "country")[
+  , .(hours = sum(wh[approach == "Direct"]), emissions = sum(emissions)), by = cluster]
+cl_size[, `:=`(`Service hours (bn)` = round(hours / 1e9),
+               `Share of global service hours` = scales::percent(hours / sum(hours), accuracy = 1),
+               `Emissions, sum of approaches (Gt CO2e)` = round(emissions / 1000, 1))]
+cl_size[, c("hours", "emissions") := NULL]
+```
+
+```{r cluster-table-k3}
+tab_cl <- cl_dt[order(cluster, -sil_width),
+  .(Members    = paste(country_label, collapse = ", "),
+    Archetypes = paste(country_label[archetype != ""][order(archetype[archetype != ""])], collapse = "; "),
+    n          = .N,
+    Embodied   = round(median(Embodied), 2), Direct = round(median(Direct), 2),
+    Enabled    = round(median(Enabled), 2),  `Work-life` = round(median(`Work-life`), 2),
+    `Mean silhouette` = round(mean(sil_width), 2)),
+  by = cluster]
+tab_cl <- merge(tab_cl, cl_size, by = "cluster")
+setnames(tab_cl, "cluster", "Cluster")
+kable_save(tab_cl, caption = paste0("Clusters (", if (cluster_method == "ward") "Ward" else "k-medoids",
+             ", k = ", k_final, "): members, proposed archetypes ",
+             "and median services intensities (kg CO2e/hour), 2022. Rest-of-World aggregates are not chosen as archetypes."))
+
+cl_dt[archetype != "", .(Cluster = cluster, Archetype = archetype, Country = country_label, Region = region,
+                         Embodied = round(Embodied, 2), Direct = round(Direct, 2),
+                         Enabled = round(Enabled, 2), `Work-life` = round(`Work-life`, 2),
+                         `Silhouette width` = round(sil_width, 2))][order(Cluster, Archetype)] |>
+  kable_save(caption = "Proposed archetypical countries per cluster.")
+```
+
+```{r cluster-figures-k3}
+# PCA of the standardised log intensities, coloured by cluster, archetypes labelled
+pc <- prcomp(Z)
+ve <- round(100 * pc$sdev^2 / sum(pc$sdev^2))
+sc_pc <- data.table(country = rownames(Z), pc$x[, 1:2])
+sc_pc <- merge(sc_pc, cl_dt[, .(country, country_label, cluster, archetype)], by = "country")
+load_pc <- data.table(var = rownames(pc$rotation), pc$rotation[, 1:2])
+arrow_scale <- 0.8 * max(abs(sc_pc[, .(PC1, PC2)])) / max(abs(load_pc[, .(PC1, PC2)]))
+p_pca <- ggplot(sc_pc, aes(PC1, PC2, colour = cluster)) +
+  geom_hline(yintercept = 0, colour = "grey90") + geom_vline(xintercept = 0, colour = "grey90") +
+  geom_segment(data = load_pc, aes(x = 0, y = 0, xend = PC1 * arrow_scale, yend = PC2 * arrow_scale),
+               inherit.aes = FALSE, colour = "grey55", arrow = arrow(length = unit(0.15, "cm"))) +
+  geom_text(data = load_pc, aes(x = PC1 * arrow_scale * 1.1, y = PC2 * arrow_scale * 1.1, label = var),
+            inherit.aes = FALSE, colour = "grey35", size = 3) +
+  geom_point(aes(size = archetype != ""), alpha = 0.9) +
+  geom_text(aes(label = country_label, fontface = ifelse(archetype != "", "bold", "plain")),
+            size = 2.5, vjust = -0.9, show.legend = FALSE) +
+  scale_colour_manual(values = cluster_cols) +
+  scale_size_manual(values = c(`FALSE` = 1.8, `TRUE` = 3.5), guide = "none") +
+  labs(x = paste0("PC1 (", ve[1], "%)"), y = paste0("PC2 (", ve[2], "%)"), colour = NULL) +
+  theme_report() +
+  theme(aspect.ratio = 1, axis.title.x = element_text(), axis.text.x = element_text(angle = 0, hjust = 0.5),
+        axis.line.y = element_line(colour = "grey50", linewidth = 0.3))
+save_plot(p_pca, paste0("cluster_pca_", sol_tag), width = 10, height = 10)
+
+# cluster profiles: intensities per approach (log scale), archetypes highlighted
+prof <- melt(cl_dt[, c("country", "country_label", "cluster", "archetype", varlab_lvls), with = FALSE],
+             id.vars = c("country", "country_label", "cluster", "archetype"),
+             variable.name = "approach", value.name = "intensity")
+p_prof <- ggplot(prof, aes(cluster, intensity, colour = cluster)) +
+  geom_boxplot(outlier.shape = NA, width = 0.6) +
+  geom_jitter(data = prof[archetype == ""], width = 0.12, height = 0, size = 1.2, alpha = 0.6) +
+  geom_point(data = prof[archetype != ""], size = 3, shape = 18, colour = "black") +
+  geom_text(data = prof[archetype != ""], aes(label = country_label), colour = "black",
+            size = 2.4, hjust = -0.15, show.legend = FALSE) +
+  facet_wrap(~ approach, nrow = 1, scales = "free_y") +
+  scale_y_log10(labels = scales::label_number(drop0trailing = TRUE)) +
+  scale_colour_manual(values = cluster_cols, guide = "none") +
+  labs(y = "kg CO₂e/hour (log scale)") +
+  theme_report() +
+  theme(axis.line.y = element_line(colour = "grey50", linewidth = 0.3),
+        panel.grid.major.y = element_line(colour = "grey92", linewidth = 0.3))
+save_plot(p_prof, paste0("cluster_profiles_", sol_tag), width = 13, height = 5.5)
+
+# silhouette plot
+p_sil <- factoextra::fviz_silhouette(sil_obj, print.summary = FALSE, label = TRUE) +
+  labs(title = NULL) + theme_report() + theme(axis.text.x = element_text(angle = 90, size = 6))
+save_plot(p_sil, paste0("cluster_silhouette_", sol_tag), width = 12, height = 5)
+```
+
+##### UMAP
+
+Two-dimensional UMAP embedding of the standardised log intensities (same input
+as the clustering), coloured by cluster; archetypes in bold. UMAP preserves
+local neighbourhoods (which countries are similar), not global distances: the
+size of clusters and the distances between them in the plot should not be
+interpreted. With 49 units the layout depends somewhat on `n_neighbors`.
+
+```{r cluster-umap-k3}
+umap_neighbors <- 10    # size of the local neighbourhood (smaller = more local structure)
+set.seed(42)
+um <- uwot::umap(Z, n_neighbors = umap_neighbors, min_dist = 0.3, metric = "euclidean",
+                 n_threads = 1, n_sgd_threads = 1)       # single thread -> reproducible layout
+um_dt <- data.table(country = rownames(Z), UMAP1 = um[, 1], UMAP2 = um[, 2])
+um_dt <- merge(um_dt, cl_dt[, .(country, country_label, cluster, archetype)], by = "country")
+
+p_umap <- ggplot(um_dt, aes(UMAP1, UMAP2, colour = cluster)) +
+  geom_point(aes(size = archetype != ""), alpha = 0.9) +
+  geom_text(aes(label = country_label, fontface = ifelse(archetype != "", "bold", "plain")),
+            size = 2.5, vjust = -0.9, show.legend = FALSE) +
+  scale_colour_manual(values = cluster_cols) +
+  scale_size_manual(values = c(`FALSE` = 1.8, `TRUE` = 3.5), guide = "none") +
+  labs(x = "UMAP 1", y = "UMAP 2", colour = NULL) +
+  theme_report() +
+  theme(aspect.ratio = 1, axis.title.x = element_text(), axis.text.x = element_text(angle = 0, hjust = 0.5),
+        axis.line.y = element_line(colour = "grey50", linewidth = 0.3))
+save_plot(p_umap, paste0("cluster_umap_", sol_tag), width = 10, height = 10)
+```
+
+#### Robustness
+
+##### Alternative method and bootstrap stability
+
+```{r cluster-robustness-k3}
+ward_cl <- cutree(hc, k = k_final)
+pam_cl  <- cluster::pam(Z, k_final)$clustering
+alt_cl  <- if (cluster_method == "ward") pam_cl else ward_cl
+alt_name  <- if (cluster_method == "ward") "PAM" else "Ward"
+main_name <- if (cluster_method == "ward") "Ward" else "PAM"
+ari_alt <- fpc::cluster.stats(D, cl_main, alt_cl)$corrected.rand
+
+# dendrogram; branch colours follow the Ward clusters (= main clusters if cluster_method == "ward")
+hc_lab <- hc; hc_lab$labels <- X$country_label[match(hc$labels, X$country)]   # full names in the dendrogram
+ward_ids_in_dend_order <- unique(ward_cl[hc$order])
+dend_cols <- if (cluster_method == "ward")
+  unname(cluster_cols[paste("Cluster", match(ward_ids_in_dend_order, ord))]) else unname(cluster_cols)
+p_dend <- factoextra::fviz_dend(hc_lab, k = k_final, horiz = TRUE, cex = 0.6, rect = TRUE,
+                                rect_border = "grey70", rect_fill = FALSE,
+                                k_colors = dend_cols, labels_track_height = 2,
+                                main = "Ward's hierarchical clustering (colours = Ward clusters)",
+                                ylab = "Height (Ward.D2)")
+save_plot(p_dend, paste0("cluster_dendrogram_ward_", sol_tag), width = 9, height = 11)
+
+# cross-tabulation main vs alternative method
+xt <- table(cl_dt$cluster[match(rownames(Z), cl_dt$country)], alt_cl)
+kable_save(as.data.frame.matrix(xt),
+             caption = paste0(main_name, " clusters (rows) vs. ", alt_name, " clusters (columns); ",
+                              "adjusted Rand index = ", round(ari_alt, 2), " (1 = identical, 0 = chance)."))
+
+# bootstrap stability of the main clusters (Jaccard; > 0.75 stable, 0.6-0.75 patterns, < 0.5 dissolved)
+cb <- if (cluster_method == "ward") {
+  fpc::clusterboot(Z, B = 200, bootmethod = "boot", clustermethod = fpc::hclustCBI,
+                   method = "ward.D2", k = k_final, count = FALSE, seed = 42)
+} else {
+  fpc::clusterboot(Z, B = 200, bootmethod = "boot", clustermethod = fpc::pamkCBI,
+                   krange = k_final, count = FALSE, seed = 42)
+}
+stab <- data.table(cl_raw = seq_len(k_final), jaccard = cb$bootmean)
+stab[, cluster := paste("Cluster", match(cl_raw, ord))]
+kable_save(stab[order(cluster), .(Cluster = cluster, `Mean Jaccard (bootstrap)` = round(jaccard, 2))],
+             caption = paste0("Bootstrap stability of the ", main_name, " clusters (200 resamples)."))
+```
+
+##### Equal weight per region
+
+30 of the 49 units are in EU+, so with equal country weights European
+differences shape the clusters strongly. Here each of the 8 regions gets the
+same total weight (countries within a region share it equally), using weighted
+k-medoids (`WeightedCluster`).
+
+```{r cluster-region-weights-k3}
+w <- as.numeric(1 / table(X$region)[as.character(X$region)])
+w <- w / sum(w) * length(w)
+asw_w <- sapply(2:k_max, function(k) {
+  wc <- WeightedCluster::wcKMedoids(D, k = k, weights = w)
+  WeightedCluster::wcClusterQuality(D, wc$clustering, weights = w)$stats[["ASW"]]
+})
+k_w <- (2:k_max)[which.max(asw_w)]
+wc_final <- WeightedCluster::wcKMedoids(D, k = k_final, weights = w)
+wc_cl <- as.integer(factor(wc_final$clustering))
+ari_w <- fpc::cluster.stats(D, cl_main, wc_cl)$corrected.rand
+
+data.table(k = 2:k_max,
+           `ASW, equal country weights` = round(sil_k$asw, 2),
+           `ASW, equal region weights`  = round(asw_w, 2)) |>
+  kable_save(caption = paste0("Average silhouette width by number of clusters. Best k: ", k_sil,
+                                " (equal country weights) vs. ", k_w, " (equal region weights)."))
+
+xt_w <- table(`Equal country weights` = cl_dt$cluster[match(rownames(Z), cl_dt$country)],
+              `Equal region weights`  = wc_cl)
+kable_save(as.data.frame.matrix(xt_w),
+             caption = paste0("Cluster membership at k = ", k_final, ": equal country weights (rows) vs. ",
+                              "equal region weights (columns, weighted k-medoids); adjusted Rand index = ",
+                              round(ari_w, 2), ". With cluster_method = \"ward\" part of the difference reflects the method."))
+```
+
+### Solution D: 4 clusters
+
+```{r cluster-setup-k4}
+k_final <- 4
+sol_tag <- "k4"   # suffix of the figure files
+```
+
+#### Clusters and archetypes
+
+```{r cluster-pam-k4}
+# main clustering: Ward (cut of the dendrogram) or k-medoids
+hc <- hclust(D, method = "ward.D2")
+cl_main <- if (cluster_method == "ward") cutree(hc, k = k_final) else cluster::pam(Z, k_final)$clustering
+names(cl_main) <- rownames(Z)
+sil_obj <- cluster::silhouette(cl_main, D)
+
+# relabel clusters from low to high median total services intensity
+cl_dt <- data.table(country = rownames(Z), cl_raw = as.integer(cl_main))
+cl_dt <- merge(cl_dt, X, by = "country")
+cl_dt[, total := Embodied + Direct + Enabled + `Work-life`]
+ord <- cl_dt[, .(m = median(total)), by = cl_raw][order(m), cl_raw]
+cl_dt[, cluster := factor(paste("Cluster", match(cl_raw, ord)), levels = paste("Cluster", seq_len(k_final)))]
+
+# silhouette widths and distance to the cluster medoid (member with the smallest
+# sum of distances to the other members of its cluster)
+sil_w <- setNames(sil_obj[, "sil_width"], rownames(Z))
+cl_dt[, sil_width := sil_w[country]]
+Dm <- as.matrix(D)
+medoid_codes <- sapply(seq_len(k_final), function(j) {
+  m <- rownames(Z)[cl_main == j]
+  m[which.min(rowSums(Dm[m, m, drop = FALSE]))]
+})
+cl_dt[, medoid := medoid_codes[cl_raw]]
+cl_dt[, dist_medoid := Dm[cbind(country, medoid)]]
+
+# archetypes: (1) medoid, or the non-RoW member closest to it; (2) the non-RoW member
+# with the highest silhouette width
+cl_dt[, archetype := ""]
+for (cc in levels(cl_dt$cluster)) {
+  cand <- cl_dt[cluster == cc & !country %in% row_codes]
+  if (!nrow(cand)) next
+  a1 <- cand[order(dist_medoid)][1, country]
+  rest <- cand[country != a1][order(-sil_width)]
+  cl_dt[country == a1, archetype := if (a1 %in% medoid_codes) "1 (medoid)" else "1 (closest to medoid)"]
+  if (nrow(rest)) cl_dt[country == rest[1, country], archetype := "2 (highest silhouette)"]
+}
+cluster_cols <- setNames(
+  if (k_final <= 7) as.vector(khroma::colour("bright")(k_final)) else grDevices::hcl.colors(k_final, "Dark 3"),
+  levels(cl_dt$cluster))
+
+# cluster weights in the world: service hours and emissions
+cl_size <- merge(cl_dt[, .(country, cluster)], cl_in, by = "country")[
+  , .(hours = sum(wh[approach == "Direct"]), emissions = sum(emissions)), by = cluster]
+cl_size[, `:=`(`Service hours (bn)` = round(hours / 1e9),
+               `Share of global service hours` = scales::percent(hours / sum(hours), accuracy = 1),
+               `Emissions, sum of approaches (Gt CO2e)` = round(emissions / 1000, 1))]
+cl_size[, c("hours", "emissions") := NULL]
+```
+
+```{r cluster-table-k4}
+tab_cl <- cl_dt[order(cluster, -sil_width),
+  .(Members    = paste(country_label, collapse = ", "),
+    Archetypes = paste(country_label[archetype != ""][order(archetype[archetype != ""])], collapse = "; "),
+    n          = .N,
+    Embodied   = round(median(Embodied), 2), Direct = round(median(Direct), 2),
+    Enabled    = round(median(Enabled), 2),  `Work-life` = round(median(`Work-life`), 2),
+    `Mean silhouette` = round(mean(sil_width), 2)),
+  by = cluster]
+tab_cl <- merge(tab_cl, cl_size, by = "cluster")
+setnames(tab_cl, "cluster", "Cluster")
+kable_save(tab_cl, caption = paste0("Clusters (", if (cluster_method == "ward") "Ward" else "k-medoids",
+             ", k = ", k_final, "): members, proposed archetypes ",
+             "and median services intensities (kg CO2e/hour), 2022. Rest-of-World aggregates are not chosen as archetypes."))
+
+cl_dt[archetype != "", .(Cluster = cluster, Archetype = archetype, Country = country_label, Region = region,
+                         Embodied = round(Embodied, 2), Direct = round(Direct, 2),
+                         Enabled = round(Enabled, 2), `Work-life` = round(`Work-life`, 2),
+                         `Silhouette width` = round(sil_width, 2))][order(Cluster, Archetype)] |>
+  kable_save(caption = "Proposed archetypical countries per cluster.")
+```
+
+```{r cluster-figures-k4}
+# PCA of the standardised log intensities, coloured by cluster, archetypes labelled
+pc <- prcomp(Z)
+ve <- round(100 * pc$sdev^2 / sum(pc$sdev^2))
+sc_pc <- data.table(country = rownames(Z), pc$x[, 1:2])
+sc_pc <- merge(sc_pc, cl_dt[, .(country, country_label, cluster, archetype)], by = "country")
+load_pc <- data.table(var = rownames(pc$rotation), pc$rotation[, 1:2])
+arrow_scale <- 0.8 * max(abs(sc_pc[, .(PC1, PC2)])) / max(abs(load_pc[, .(PC1, PC2)]))
+p_pca <- ggplot(sc_pc, aes(PC1, PC2, colour = cluster)) +
+  geom_hline(yintercept = 0, colour = "grey90") + geom_vline(xintercept = 0, colour = "grey90") +
+  geom_segment(data = load_pc, aes(x = 0, y = 0, xend = PC1 * arrow_scale, yend = PC2 * arrow_scale),
+               inherit.aes = FALSE, colour = "grey55", arrow = arrow(length = unit(0.15, "cm"))) +
+  geom_text(data = load_pc, aes(x = PC1 * arrow_scale * 1.1, y = PC2 * arrow_scale * 1.1, label = var),
+            inherit.aes = FALSE, colour = "grey35", size = 3) +
+  geom_point(aes(size = archetype != ""), alpha = 0.9) +
+  geom_text(aes(label = country_label, fontface = ifelse(archetype != "", "bold", "plain")),
+            size = 2.5, vjust = -0.9, show.legend = FALSE) +
+  scale_colour_manual(values = cluster_cols) +
+  scale_size_manual(values = c(`FALSE` = 1.8, `TRUE` = 3.5), guide = "none") +
+  labs(x = paste0("PC1 (", ve[1], "%)"), y = paste0("PC2 (", ve[2], "%)"), colour = NULL) +
+  theme_report() +
+  theme(aspect.ratio = 1, axis.title.x = element_text(), axis.text.x = element_text(angle = 0, hjust = 0.5),
+        axis.line.y = element_line(colour = "grey50", linewidth = 0.3))
+save_plot(p_pca, paste0("cluster_pca_", sol_tag), width = 10, height = 10)
+
+# cluster profiles: intensities per approach (log scale), archetypes highlighted
+prof <- melt(cl_dt[, c("country", "country_label", "cluster", "archetype", varlab_lvls), with = FALSE],
+             id.vars = c("country", "country_label", "cluster", "archetype"),
+             variable.name = "approach", value.name = "intensity")
+p_prof <- ggplot(prof, aes(cluster, intensity, colour = cluster)) +
+  geom_boxplot(outlier.shape = NA, width = 0.6) +
+  geom_jitter(data = prof[archetype == ""], width = 0.12, height = 0, size = 1.2, alpha = 0.6) +
+  geom_point(data = prof[archetype != ""], size = 3, shape = 18, colour = "black") +
+  geom_text(data = prof[archetype != ""], aes(label = country_label), colour = "black",
+            size = 2.4, hjust = -0.15, show.legend = FALSE) +
+  facet_wrap(~ approach, nrow = 1, scales = "free_y") +
+  scale_y_log10(labels = scales::label_number(drop0trailing = TRUE)) +
+  scale_colour_manual(values = cluster_cols, guide = "none") +
+  labs(y = "kg CO₂e/hour (log scale)") +
+  theme_report() +
+  theme(axis.line.y = element_line(colour = "grey50", linewidth = 0.3),
+        panel.grid.major.y = element_line(colour = "grey92", linewidth = 0.3))
+save_plot(p_prof, paste0("cluster_profiles_", sol_tag), width = 13, height = 5.5)
+
+# silhouette plot
+p_sil <- factoextra::fviz_silhouette(sil_obj, print.summary = FALSE, label = TRUE) +
+  labs(title = NULL) + theme_report() + theme(axis.text.x = element_text(angle = 90, size = 6))
+save_plot(p_sil, paste0("cluster_silhouette_", sol_tag), width = 12, height = 5)
+```
+
+##### UMAP
+
+Two-dimensional UMAP embedding of the standardised log intensities (same input
+as the clustering), coloured by cluster; archetypes in bold. UMAP preserves
+local neighbourhoods (which countries are similar), not global distances: the
+size of clusters and the distances between them in the plot should not be
+interpreted. With 49 units the layout depends somewhat on `n_neighbors`.
+
+```{r cluster-umap-k4}
+umap_neighbors <- 10    # size of the local neighbourhood (smaller = more local structure)
+set.seed(42)
+um <- uwot::umap(Z, n_neighbors = umap_neighbors, min_dist = 0.3, metric = "euclidean",
+                 n_threads = 1, n_sgd_threads = 1)       # single thread -> reproducible layout
+um_dt <- data.table(country = rownames(Z), UMAP1 = um[, 1], UMAP2 = um[, 2])
+um_dt <- merge(um_dt, cl_dt[, .(country, country_label, cluster, archetype)], by = "country")
+
+p_umap <- ggplot(um_dt, aes(UMAP1, UMAP2, colour = cluster)) +
+  geom_point(aes(size = archetype != ""), alpha = 0.9) +
+  geom_text(aes(label = country_label, fontface = ifelse(archetype != "", "bold", "plain")),
+            size = 2.5, vjust = -0.9, show.legend = FALSE) +
+  scale_colour_manual(values = cluster_cols) +
+  scale_size_manual(values = c(`FALSE` = 1.8, `TRUE` = 3.5), guide = "none") +
+  labs(x = "UMAP 1", y = "UMAP 2", colour = NULL) +
+  theme_report() +
+  theme(aspect.ratio = 1, axis.title.x = element_text(), axis.text.x = element_text(angle = 0, hjust = 0.5),
+        axis.line.y = element_line(colour = "grey50", linewidth = 0.3))
+save_plot(p_umap, paste0("cluster_umap_", sol_tag), width = 10, height = 10)
+```
+
+#### Robustness
+
+##### Alternative method and bootstrap stability
+
+```{r cluster-robustness-k4}
+ward_cl <- cutree(hc, k = k_final)
+pam_cl  <- cluster::pam(Z, k_final)$clustering
+alt_cl  <- if (cluster_method == "ward") pam_cl else ward_cl
+alt_name  <- if (cluster_method == "ward") "PAM" else "Ward"
+main_name <- if (cluster_method == "ward") "Ward" else "PAM"
+ari_alt <- fpc::cluster.stats(D, cl_main, alt_cl)$corrected.rand
+
+# dendrogram; branch colours follow the Ward clusters (= main clusters if cluster_method == "ward")
+hc_lab <- hc; hc_lab$labels <- X$country_label[match(hc$labels, X$country)]   # full names in the dendrogram
+ward_ids_in_dend_order <- unique(ward_cl[hc$order])
+dend_cols <- if (cluster_method == "ward")
+  unname(cluster_cols[paste("Cluster", match(ward_ids_in_dend_order, ord))]) else unname(cluster_cols)
+p_dend <- factoextra::fviz_dend(hc_lab, k = k_final, horiz = TRUE, cex = 0.6, rect = TRUE,
+                                rect_border = "grey70", rect_fill = FALSE,
+                                k_colors = dend_cols, labels_track_height = 2,
+                                main = "Ward's hierarchical clustering (colours = Ward clusters)",
+                                ylab = "Height (Ward.D2)")
+save_plot(p_dend, paste0("cluster_dendrogram_ward_", sol_tag), width = 9, height = 11)
+
+# cross-tabulation main vs alternative method
+xt <- table(cl_dt$cluster[match(rownames(Z), cl_dt$country)], alt_cl)
+kable_save(as.data.frame.matrix(xt),
+             caption = paste0(main_name, " clusters (rows) vs. ", alt_name, " clusters (columns); ",
+                              "adjusted Rand index = ", round(ari_alt, 2), " (1 = identical, 0 = chance)."))
+
+# bootstrap stability of the main clusters (Jaccard; > 0.75 stable, 0.6-0.75 patterns, < 0.5 dissolved)
+cb <- if (cluster_method == "ward") {
+  fpc::clusterboot(Z, B = 200, bootmethod = "boot", clustermethod = fpc::hclustCBI,
+                   method = "ward.D2", k = k_final, count = FALSE, seed = 42)
+} else {
+  fpc::clusterboot(Z, B = 200, bootmethod = "boot", clustermethod = fpc::pamkCBI,
+                   krange = k_final, count = FALSE, seed = 42)
+}
+stab <- data.table(cl_raw = seq_len(k_final), jaccard = cb$bootmean)
+stab[, cluster := paste("Cluster", match(cl_raw, ord))]
+kable_save(stab[order(cluster), .(Cluster = cluster, `Mean Jaccard (bootstrap)` = round(jaccard, 2))],
+             caption = paste0("Bootstrap stability of the ", main_name, " clusters (200 resamples)."))
+```
+
+##### Equal weight per region
+
+30 of the 49 units are in EU+, so with equal country weights European
+differences shape the clusters strongly. Here each of the 8 regions gets the
+same total weight (countries within a region share it equally), using weighted
+k-medoids (`WeightedCluster`).
+
+```{r cluster-region-weights-k4}
+w <- as.numeric(1 / table(X$region)[as.character(X$region)])
+w <- w / sum(w) * length(w)
+asw_w <- sapply(2:k_max, function(k) {
+  wc <- WeightedCluster::wcKMedoids(D, k = k, weights = w)
+  WeightedCluster::wcClusterQuality(D, wc$clustering, weights = w)$stats[["ASW"]]
+})
+k_w <- (2:k_max)[which.max(asw_w)]
+wc_final <- WeightedCluster::wcKMedoids(D, k = k_final, weights = w)
+wc_cl <- as.integer(factor(wc_final$clustering))
+ari_w <- fpc::cluster.stats(D, cl_main, wc_cl)$corrected.rand
+
+data.table(k = 2:k_max,
+           `ASW, equal country weights` = round(sil_k$asw, 2),
+           `ASW, equal region weights`  = round(asw_w, 2)) |>
+  kable_save(caption = paste0("Average silhouette width by number of clusters. Best k: ", k_sil,
+                                " (equal country weights) vs. ", k_w, " (equal region weights)."))
+
+xt_w <- table(`Equal country weights` = cl_dt$cluster[match(rownames(Z), cl_dt$country)],
+              `Equal region weights`  = wc_cl)
+kable_save(as.data.frame.matrix(xt_w),
+             caption = paste0("Cluster membership at k = ", k_final, ": equal country weights (rows) vs. ",
+                              "equal region weights (columns, weighted k-medoids); adjusted Rand index = ",
+                              round(ari_w, 2), ". With cluster_method = \"ward\" part of the difference reflects the method."))
+```
+
+
+## Work linkages of services
+
+### Work hours supplied to services by sending sector
+
+The reverse view of the figures above: the working hours that other sectors
+(and services themselves) supply to the service sector as inputs (direct hours
+of the supplying industries allocated to their buyers, global, 2022), by
+sending sector and by receiving service subsector.
+
+
+#### Working hours (billions) supplied to each service subsector, by sending sector, 2022: (a) absolute, (b) shares.
+
+```{r inputs-to-services-by-subsector}
+ip_rec <- ip[, .(value = sum(hours)), by = .(subsector_fo, sector)]
+p_abs <- ggplot(ip_rec, aes(x = subsector_fo, y = value, fill = sector)) +
+  geom_col(position = "stack", width = 0.7) +
+  scale_fill_sector() +
+  scale_y_continuous(breaks = breaks_drop_top, expand = expansion(mult = c(0, 0.08))) +
+  ggtitle("a) Working hours supplied (billions)") +
+  theme_report() + theme(axis.title.y = element_blank())
+p_shr <- ggplot(ip_rec, aes(x = subsector_fo, y = value, fill = sector)) +
+  geom_col(position = "fill", width = 0.7) +
+  scale_fill_sector() +
+  scale_y_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.02))) +
+  ggtitle("b) Share of sending sectors") +
+  theme_report() + theme(axis.title.y = element_blank())
+p <- (p_abs | p_shr) + plot_layout(guides = "collect") &
+  guides(fill = guide_legend(nrow = 1)) & theme(legend.position = "bottom")
+save_plot(p, "inputs_to_services_by_receiving_subsector", width = 13, height = 6.5)
+```
+
+#### Working hours (billions) supplied to each service subsector, by sending sector and sending service subsector, 2022: (a) absolute, (b) shares.
+
+As the previous figure, but with the sending service sector split into its subsectors
+(non-service sending sectors in grey/brown tones, service subsectors in their
+usual colours).
+
+```{r inputs-to-services-by-subsector-detail}
+ip2 <- datawhds[sector_fo == "Services",
+                .(value = sum(value, na.rm = TRUE) / 1e9),
+                by = .(sender = fifelse(sector == "Services", as.character(subsector), as.character(sector)),
+                       subsector_fo)]
+non_services <- setdiff(sector_levels, "Services")
+sender_lvls  <- c(non_services, subsector_lvls)
+sender_cols  <- c(setNames(c("#8C6D31", "#5A5A5A", "#969696", "#C8C8C8", "#2B2B2B"), non_services),
+                  subsector_cols)
+ip2[, sender := factor(sender, levels = sender_lvls)]
+ip2[, subsector_fo := factor(subsector_fo, levels = subsector_lvls)]
+
+sc_sender <- scale_fill_manual(values = sender_cols, limits = sender_lvls, name = "Sending sector / service subsector")
+p_abs <- ggplot(ip2, aes(x = subsector_fo, y = value, fill = sender)) +
+  geom_col(position = "stack", width = 0.7) + sc_sender +
+  scale_y_continuous(breaks = breaks_drop_top, expand = expansion(mult = c(0, 0.08))) +
+  ggtitle("a) Working hours supplied (billions)") +
+  theme_report() + theme(axis.title.y = element_blank())
+p_shr <- ggplot(ip2, aes(x = subsector_fo, y = value, fill = sender)) +
+  geom_col(position = "fill", width = 0.7) + sc_sender +
+  scale_y_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.02))) +
+  ggtitle("b) Share of sending sectors / service subsectors") +
+  theme_report() + theme(axis.title.y = element_blank())
+p <- (p_abs | p_shr) + plot_layout(guides = "collect") &
+  guides(fill = guide_legend(nrow = 4, byrow = TRUE, title.position = "top")) &
+  theme(legend.position = "bottom", legend.title = element_text(size = 9))
+save_plot(p, "inputs_to_services_by_receiving_subsector_detail", width = 13, height = 7.5)
+```
+
+#### Working hours (billions) supplied to each service subsector by phase-out category of the sending industries, 2022.
+
+```{r inputs-to-services-phase-out}
+ip_ph <- ip[, .(value = sum(hours)), by = .(subsector_fo, phaseout = as_phaseout(phaseout))]
+p <- ggplot(ip_ph, aes(x = subsector_fo, y = value, fill = phaseout)) +
+  geom_col(position = "stack", width = 0.7) +
+  scale_fill_phaseout() +
+  scale_y_continuous(breaks = breaks_drop_top, expand = expansion(mult = c(0, 0.08))) +
+  labs(y = "Working hours (billions)") +
+  guides(fill = guide_legend(reverse = TRUE)) +
+  theme_report()
+save_plot(p, "inputs_to_services_phase_out", width = 9, height = 6)
+```
+
+
+### First-order links by phase-out category
+
+#### Embodied (upstream, first-order) working hours (billions) of the service sector by linked sector and phase-out category, 2022.
+
+```{r embodied-work-across-sectors-phase-out}
+
+ap <- datafol[sector == "Services" & variable == "Upstream work",
+              .(hours = sum(value, na.rm = TRUE) / 1e9),
+              .(sector, phaseout_fo, sector_fo)]
+ap[, phaseout_fo := as_phaseout(phaseout_fo)]
+
+p <- ggplot(ap, aes(x = sector_fo, y = hours, fill = phaseout_fo)) +
+  geom_col(width = 0.7) +
+  scale_fill_phaseout() +
+  ylab("Working hours (billions)") +
+  scale_y_continuous(breaks = breaks_drop_top, expand = expansion(mult = c(0, 0.08))) +
+  guides(fill = guide_legend(reverse = TRUE)) +
+  theme_report()
+
+save_plot(p, "embodied_work_across_sectors_phase_out")
+
+```
+
+#### Enabled (downstream, first-order) working hours (billions) of the service sector by linked sector and phase-out category, 2022.
+
+```{r enabled-work-across-sectors-phase-out}
+
+ap <- datafol[sector == "Services" & variable == "Downstream work",
+              .(hours = sum(value, na.rm = TRUE) / 1e9),
+              .(sector, phaseout_fo, sector_fo)]
+ap[, phaseout_fo := as_phaseout(phaseout_fo)]
+
+p <- ggplot(ap, aes(x = sector_fo, y = hours, fill = phaseout_fo)) +
+  geom_col(width = 0.7) +
+  scale_fill_phaseout() +
+  ylab("Working hours (billions)") +
+  scale_y_continuous(breaks = breaks_drop_top, expand = expansion(mult = c(0, 0.08))) +
+  guides(fill = guide_legend(reverse = TRUE)) +
+  theme_report()
+
+save_plot(p, "enabled_work_across_sectors_phase_out")
+
+```
+
+# Session info
+
+
+```{r session-info}
+sessionInfo()
+```
