@@ -20,7 +20,7 @@ editor_options:
 # Setup
 
 Knit from the project folder (`Work/`, the folder that contains this repository):
-the EXIOBASE results are read from `data/exiobase_3.10.2/`, the sector
+the EXIOBASE results are read from `data/Results Exiobase 7.12.26/`, the sector
 classification from `servicepressures/analysis/Sector_overview.xlsx`, the
 processed tables are cached in `data/services/`, and all figures and tables are
 written to `plots/services/`. The data folder is organised by source, one file per year:
@@ -29,19 +29,21 @@ written to `plots/services/`. The data folder is organised by source, one file p
 servicepressures/analysis/
   Sector_overview.xlsx                      sector / subsector / phase-out classification,
                                             incl. order of the service subsectors (subsector_order)
-data/exiobase_3.10.2/                       EXIOBASE 3.10.2 results of 02-06-26 (shared with workpressures)
-  emissions_analysis/                       emissions_analysis_<year>.xlsx, 1995-2022 (one sheet per country)
-  workhours_analysis/                       workhours_analysis_<year>.xlsx, 1995-2022 (one sheet per country:
-                                            direct, upstream and downstream work hours by industry)
-  link_supplier_buyer_first_order/          Link-supplier-buyer_first_order_<year>.xlsx, 1995-2022
-                                            (sheets "Upstream work" / "Downstream work": industry x industry)
-  wh_supplier_to_buyer/                     WH_supplier_to_buyer_<year>.xlsx, 2022 only
+data/Results Exiobase 7.12.26/              EXIOBASE 3.10.2 results of 07-12-26 (shared with workpressures),
+  results_<year>/                           one folder per year, 1995-2022:
+    emissions_analysis_<year>.xlsx          one sheet per country
+    workhours_analysis_<year>.xlsx          one sheet per country: direct, upstream and downstream
+                                            work hours by industry
+    Link-supplier-buyer_first_order_<year>.xlsx
+                                            sheets "Upstream work" / "Downstream work": industry x industry
+    ...                                     further result files, not read here
+data/exiobase_3.10.2/wh_supplier_to_buyer/  WH_supplier_to_buyer_<year>.xlsx, 2022 only, from the results of
+                                            02-06-26 (not in the 07-12-26 run)
                                             (industry x industry + "Final demand")
-  ...                                       further result files, not read here
 data/services/                              processed tables (*.fst), written automatically
 ```
 
-All results are based on EXIOBASE 3.10.2 (results of 02-06-26). Figures and
+All results are based on EXIOBASE 3.10.2 (results of 07-12-26). Figures and
 tables refer to the latest year (2022) unless stated otherwise; the full
 1995-2022 series is kept in `datay` (emissions/work hours), `datawhy`
 (direct/embodied/enabled work hours) and `datafoly` (first-order links) for
@@ -65,7 +67,8 @@ library(modelsummary) # regression tables and coefficient plots
 #   cluster, factoextra, NbClust, fpc, WeightedCluster, uwot (country clustering)
 
 # ---- Settings ----
-data_dir    <- "data/exiobase_3.10.2"                           # EXIOBASE results (folder structure see above)
+data_dir    <- "data/Results Exiobase 7.12.26"                  # EXIOBASE results, one folder results_<year> per year
+wh_dir      <- "data/exiobase_3.10.2/wh_supplier_to_buyer"      # WH_supplier_to_buyer (results of 02-06-26)
 sector_file <- "servicepressures/analysis/Sector_overview.xlsx"   # sector classification
 plot_dir    <- "plots/services"                                 # output folder for figures
 dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
@@ -211,9 +214,9 @@ cache_objects <- c("data", "datay", "datawh", "datawhy",
                    "datafol", "datafoly", "datawhds", "datawhdsy")
 cache_files <- file.path(cache_dir, paste0(cache_objects, ".fst"))
 input_files <- c(sector_file,
-                 list.files(file.path(data_dir, c("emissions_analysis", "workhours_analysis",
-                                                  "link_supplier_buyer_first_order", "wh_supplier_to_buyer")),
-                            full.names = TRUE))
+                 list.files(data_dir, pattern = "^(emissions_analysis|workhours_analysis|Link-supplier-buyer_first_order)_[0-9]{4}\\.xlsx$",
+                            recursive = TRUE, full.names = TRUE),
+                 list.files(wh_dir, full.names = TRUE))
 use_cache <- !rebuild_cache && all(file.exists(cache_files)) &&
   min(file.mtime(cache_files)) > max(file.mtime(input_files))
 cat(if (use_cache) "Cache is up to date -> processed data are loaded from" else
@@ -228,14 +231,14 @@ cat(if (use_cache) "Cache is up to date -> processed data are loaded from" else
 # ==== read emissions data ====
 
 fun.x <- function(co, yr) {
-  dt <- data.table(read.xlsx(file.path(data_dir, "emissions_analysis",
+  dt <- data.table(read.xlsx(file.path(data_dir, paste0("results_", yr),
                                        paste0("emissions_analysis_", yr, ".xlsx")), sheet = co))
   dt[, country := co]
   dt[, year := yr]
   return(dt)
 }
 data_read <- list()
-sheet_names <- getSheetNames(file.path(data_dir, "emissions_analysis",
+sheet_names <- getSheetNames(file.path(data_dir, paste0("results_", max(years)),
                                        paste0("emissions_analysis_", max(years), ".xlsx")))
 for (i in years) for (h in sheet_names) data_read[[paste0(i, h)]] <- fun.x(co = h, yr = i)
 data_read <- rbindlist(data_read)
@@ -408,14 +411,14 @@ data <- data[year == max_year] # latest year
 # ==== read work hours data ====
 
 fun.wh <- function(co, yr) {
-  dt <- data.table(read.xlsx(file.path(data_dir, "workhours_analysis",
+  dt <- data.table(read.xlsx(file.path(data_dir, paste0("results_", yr),
                                        paste0("workhours_analysis_", yr, ".xlsx")), sheet = co))
   dt[, country := co]
   dt[, year := yr]
   return(dt)
 }
 data_read <- list()
-sheet_names <- getSheetNames(file.path(data_dir, "workhours_analysis",
+sheet_names <- getSheetNames(file.path(data_dir, paste0("results_", max(years)),
                                        paste0("workhours_analysis_", max(years), ".xlsx")))
 for (i in years) for (h in sheet_names) data_read[[paste0(i, h)]] <- fun.wh(co = h, yr = i)
 datawh <- rbindlist(data_read)
@@ -487,7 +490,7 @@ datawh <- datawh[year == max(year)]     # latest year
 fol_sheets <- c("Upstream work", "Downstream work")
 
 datafol <- rbindlist(lapply(years, function(yr) {
-  f <- file.path(data_dir, "link_supplier_buyer_first_order",
+  f <- file.path(data_dir, paste0("results_", yr),
                  paste0("Link-supplier-buyer_first_order_", yr, ".xlsx"))
   rbindlist(lapply(fol_sheets, function(sh) read_matrix(f, sh)[, `:=`(variable = sh, year = yr)]))
 }))
@@ -510,7 +513,7 @@ datafol <- datafol[year == max(year)]    # latest year
 # ==== work hours going to other industries and to final demand ====
 # rows = supplying industry, columns = buying industry + "Final demand";
 # all years present in the folder are read (currently 2022 only)
-wh_files <- list.files(file.path(data_dir, "wh_supplier_to_buyer"),
+wh_files <- list.files(wh_dir,
                        pattern = "^WH_supplier_to_buyer_[0-9]{4}\\.xlsx$", full.names = TRUE)
 
 datawhds <- rbindlist(lapply(wh_files, function(f)
@@ -1334,7 +1337,7 @@ chain (coverage below the chunk).
 
 ```{r first-order-emissions-data}
 # global first-order supplier x buyer emission matrices (kg CO2e -> Mt)
-link_file <- file.path(data_dir, "link_supplier_buyer_first_order",
+link_file <- file.path(data_dir, paste0("results_", max_year),
                        paste0("Link-supplier-buyer_first_order_", max_year, ".xlsx"))
 fo_em <- rbindlist(lapply(c("Upstream emissions", "Downstream emissions"), function(sh)
   read_matrix(link_file, sh)[, variable := sh]))
