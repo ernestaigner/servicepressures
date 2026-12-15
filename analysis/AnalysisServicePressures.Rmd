@@ -36,10 +36,8 @@ data/Results Exiobase 7.12.26/              EXIOBASE 3.10.2 results of 07-12-26 
                                             work hours by industry
     Link-supplier-buyer_first_order_<year>.xlsx
                                             sheets "Upstream work" / "Downstream work": industry x industry
+    WH_supplier_to_buyer_<year>.xlsx        2022 only (industry x industry + "Final demand")
     ...                                     further result files, not read here
-data/exiobase_3.10.2/wh_supplier_to_buyer/  WH_supplier_to_buyer_<year>.xlsx, 2022 only, from the results of
-                                            02-06-26 (not in the 07-12-26 run)
-                                            (industry x industry + "Final demand")
 data/services/                              processed tables (*.fst), written automatically
 ```
 
@@ -68,7 +66,6 @@ library(modelsummary) # regression tables and coefficient plots
 
 # ---- Settings ----
 data_dir    <- "data/Results Exiobase 7.12.26"                  # EXIOBASE results, one folder results_<year> per year
-wh_dir      <- "data/exiobase_3.10.2/wh_supplier_to_buyer"      # WH_supplier_to_buyer (results of 02-06-26)
 sector_file <- "servicepressures/analysis/Sector_overview.xlsx"   # sector classification
 plot_dir    <- "plots/services"                                 # output folder for figures
 dir.create(plot_dir, recursive = TRUE, showWarnings = FALSE)
@@ -214,9 +211,8 @@ cache_objects <- c("data", "datay", "datawh", "datawhy",
                    "datafol", "datafoly", "datawhds", "datawhdsy")
 cache_files <- file.path(cache_dir, paste0(cache_objects, ".fst"))
 input_files <- c(sector_file,
-                 list.files(data_dir, pattern = "^(emissions_analysis|workhours_analysis|Link-supplier-buyer_first_order)_[0-9]{4}\\.xlsx$",
-                            recursive = TRUE, full.names = TRUE),
-                 list.files(wh_dir, full.names = TRUE))
+                 list.files(data_dir, pattern = "^(emissions_analysis|workhours_analysis|Link-supplier-buyer_first_order|WH_supplier_to_buyer)_[0-9]{4}\\.xlsx$",
+                            recursive = TRUE, full.names = TRUE))
 use_cache <- !rebuild_cache && all(file.exists(cache_files)) &&
   min(file.mtime(cache_files)) > max(file.mtime(input_files))
 cat(if (use_cache) "Cache is up to date -> processed data are loaded from" else
@@ -513,8 +509,8 @@ datafol <- datafol[year == max(year)]    # latest year
 # ==== work hours going to other industries and to final demand ====
 # rows = supplying industry, columns = buying industry + "Final demand";
 # all years present in the folder are read (currently 2022 only)
-wh_files <- list.files(wh_dir,
-                       pattern = "^WH_supplier_to_buyer_[0-9]{4}\\.xlsx$", full.names = TRUE)
+wh_files <- list.files(data_dir,
+                       pattern = "^WH_supplier_to_buyer_[0-9]{4}\\.xlsx$", recursive = TRUE, full.names = TRUE)
 
 datawhds <- rbindlist(lapply(wh_files, function(f)
   read_matrix(f, 1)[, year := as.integer(gsub("\\D", "", basename(f)))]))
